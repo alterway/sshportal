@@ -1,7 +1,7 @@
 filippo.io/edwards25519 v1.1.1 h1:YpjwWWlNmGIDyXOn8zLzqiD+9TyIlPhGFG96P39uBpw=
 filippo.io/edwards25519 v1.1.1/go.mod h1:BxyFTGdWcka3PhytdK4V28tE5sGfRvvvRV7EaN4VDT4=
-github.com/alterway/gliderssh v0.4.1 h1:FcwpEk5nZIWLbvVzlo5J8OFBjyc2Z7hJ8TQIrmY85I4=
-github.com/alterway/gliderssh v0.4.1/go.mod h1:bbX4mOSFL802FvJFmJSGXjGW6FSssqRKbbTd/jim+6g=
+github.com/alterway/gliderssh v0.4.2 h1:dFVTgEumd9H8lPyhWYRG9cw4kED5Mc+ZbBx5XHlwtIA=
+github.com/alterway/gliderssh v0.4.2/go.mod h1:zeuT7X060D08K8g0c3vqSp40Ra48SC/udkoDtAkL2kg=
 github.com/asaskevich/govalidator/v12 v12.0.0 h1:AiTFC1ZWG/16bcgVZ8zXDJmMQhMovYztWFlj4I9iyUQ=
 github.com/asaskevich/govalidator/v12 v12.0.0/go.mod h1:Rly4eyDYE9One4VdXKFelwC93WbOMTTjl5gSwwP2F8o=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=

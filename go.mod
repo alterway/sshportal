@@ -45,4 +45,4 @@ go 1.26.0
 
 replace gorm.io/driver/sqlite => github.com/libvoid/sqlite v0.0.0-20260819154759-f0884b23e829
 
-replace github.com/tailscale/gliderssh => github.com/alterway/gliderssh v0.4.1
+replace github.com/tailscale/gliderssh => github.com/alterway/gliderssh v0.4.2
