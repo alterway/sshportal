@@ -23,7 +23,7 @@ import (
 	gliderssh "github.com/tailscale/gliderssh"
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/terminal" // nolint:staticcheck
+	"golang.org/x/term"
 	"gorm.io/gorm"
 )
 
@@ -1523,9 +1523,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 
 						var value string
-						term := terminal.NewTerminal(s, "Paste your key and end with a blank line> ")
+						xterm := term.NewTerminal(s, "Paste your key and end with a blank line> ")
 						for {
-							line, err := term.ReadLine()
+							line, err := xterm.ReadLine()
 							if err != nil {
 								return err
 							}
@@ -2347,9 +2347,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 
 						var reader *bufio.Reader
-						var term *terminal.Terminal
+						var xterm *term.Terminal
 						if len(sshCommand) == 0 { // interactive mode
-							term = terminal.NewTerminal(s, "Paste your key(s) and end with a blank line> ")
+							xterm = term.NewTerminal(s, "Paste your key(s) and end with a blank line> ")
 						} else {
 							fmt.Fprintf(s, "Enter key(s):\n")
 							reader = bufio.NewReader(s)
@@ -2359,7 +2359,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							var text string
 							var errReadline error
 							if len(sshCommand) == 0 { // interactive mode
-								text, errReadline = term.ReadLine()
+								text, errReadline = xterm.ReadLine()
 							} else {
 								text, errReadline = reader.ReadString('\n')
 							}
@@ -2696,9 +2696,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 	}
 
 	if len(sshCommand) == 0 { // interactive mode
-		term := terminal.NewTerminal(s, "config> ")
+		xterm := term.NewTerminal(s, "config> ")
 		for {
-			line, err := term.ReadLine()
+			line, err := xterm.ReadLine()
 			if err != nil {
 				return err
 			}
