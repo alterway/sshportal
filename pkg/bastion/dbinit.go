@@ -200,6 +200,8 @@ func DBInit(db *gorm.DB, aesKey, node string) error {
 		return err
 	}
 
+	warnACLHostPatterns(db)
+
 	return closeNodeActiveSessions(db, node)
 }
 

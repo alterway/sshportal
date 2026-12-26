@@ -186,7 +186,7 @@ Demo:
 
 | Option | Environment variable | Default | Description |
 |---|---|---|---|
-| `--bind-address` | `SSHPORTAL_BIND` | `:2222` | Address and port the SSH server listens on. |
+| `--bind-address`, `-b` | `SSHPORTAL_BIND` | `:2222` | Address and port the SSH server listens on. |
 | `--db-driver` | `SSHPORTAL_DB_DRIVER` | `sqlite3` | Database type: `sqlite3`, `mysql` (also for MariaDB) or `postgres`. |
 | `--db-conn` | `SSHPORTAL_DATABASE_URL` | `./sshportal.db?_fk=1` | Database connection string. With MySQL or MariaDB, add `parseTime=true`, for example `user:pass@tcp(host:3306)/sshportal?charset=utf8&parseTime=true&loc=Local`. |
 | `--aes-key` | `SSHPORTAL_AES_KEY` | none | Key used to encrypt the passwords and private keys stored in the database. 16, 24 or 32 characters. The passwords and keys saved while it is set are encrypted; those saved before stay in clear. Keep it safe: without it, the encrypted data can't be read. |
@@ -198,7 +198,6 @@ Demo:
 | `--session-cleanup-interval` | `SSHPORTAL_SESSION_CLEANUP_INTERVAL` | `12h` | How often the old sessions are deleted from the database. `0` disables the cleanup. |
 | `--session-cleanup-batch-size` | `SSHPORTAL_SESSION_CLEANUP_BATCH_SIZE` | `5000` | Sessions deleted per transaction. `0` deletes them all in one transaction. |
 | `--session-cleanup-batch-pause` | `SSHPORTAL_SESSION_CLEANUP_BATCH_PAUSE` | `200ms` | Pause between two batches, to spare the database and its replication. |
-| `--debug` | `SSHPORTAL_DEBUG` | `false` | Debug mode. For now it is only shown by `info`. |
 
 Durations are written like `90s`, `30m` or `240h`.
 
@@ -283,18 +282,18 @@ The SSH key of a host is learned at the first connection, then checked at the ne
 | Command | Description |
 |---|---|
 | `acl create [options]` | Adds an ACL. Options: `--usergroup` (`--ug`) and `--hostgroup` (`--hg`), repeatable; `--action allow` (default) or `deny`; `--weight` (priority, the smallest wins, default 0); `--inception` and `--expiration` (validity dates); `--comment`. |
-| `acl update [options] ACL...` | Changes ACLs. Options: `--action`, `--weight`, `--inception`, `--unset-inception`, `--expiration`, `--unset-expiration`, `--assign-usergroup`, `--unassign-usergroup`, `--assign-hostgroup`, `--unassign-hostgroup`, `--comment`. |
+| `acl update [options] ACL...` | Changes ACLs. Options: `--action`, `--weight`, `--inception`, `--unset-inception`, `--expiration`, `--unset-expiration`, `--assign-usergroup`, `--unassign-usergroup`, `--assign-hostgroup`, `--unassign-hostgroup`, `--unset-pattern`, `--comment`. |
 | `acl ls`, `acl inspect`, `acl rm` | Lists, shows or removes ACLs. |
 
-The `--pattern` option of `acl create` and `acl update` is stored but not used yet: an ACL with only a pattern has no effect.
+Host patterns are not implemented yet: `acl create` and `acl update` refuse the `--pattern` option. ACLs created with a pattern by an older version still only apply to their host groups; a warning lists them at startup, and `acl update --unset-pattern` removes their pattern.
 
 ### user
 
 | Command | Description |
 |---|---|
 | `user invite [--name NAME] [--group USERGROUP...] [--comment TEXT] <email>` | Creates a user and prints its invitation (`invite:<token>`). The user connects once with it to link a public key. |
-| `user update [options] USER...` | Changes users. Options: `--name`, `--email`, `--assign-role` and `--unassign-role` (`admin`, `listhosts`), `--assign-group` and `--unassign-group`, `--gen_invite` (new invitation token), `--remove_invite`. |
-| `user ls`, `user inspect`, `user rm` | Lists, shows or removes users. |
+| `user update [options] USER...` | Changes users. Options: `--name`, `--email`, `--assign-role` and `--unassign-role` (`admin`, `listhosts`), `--assign-group` and `--unassign-group`, `--gen_invite` (new invitation token), `--remove_invite`. Removing the admin role of the last admin is refused. |
+| `user ls`, `user inspect`, `user rm` | Lists, shows or removes users. Removing the last admin is refused. |
 
 ### userkey
 
@@ -376,7 +375,7 @@ $ sshportal healthcheck --addr=localhost:2222; echo $?
 0
 ```
 
-Options: `--addr` (default `localhost:2222`), `--db-driver`, `--db-conn`, `--quiet` (no error message), `--wait` (retries every second until the server answers).
+Options: `--addr` or `-a` (default `localhost:2222`), `--db-driver`, `--db-conn`, `--quiet` or `-q` (no error message), `--wait` or `-w` (retries every second until the server answers).
 
 ```console
 $ sshportal healthcheck --wait && ssh sshportal@localhost -p 2222
@@ -456,7 +455,7 @@ ssh web1@portal
 - A user can't reach a host that has the same name as the user: the shell opens instead. Rename the user or the host.
 - A host can't be named `healthcheck`.
 - Only the `ssh` scheme is supported in the host URLs.
-- The `--pattern` option of the ACLs has no effect yet.
+- ACL host patterns are not implemented.
 - An open session can't be closed from the shell.
 
 ---

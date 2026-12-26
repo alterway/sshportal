@@ -27,7 +27,6 @@ type serverConfig struct {
 	logsLocation             string
 	bindAddr                 string
 	nodeName                 string
-	debug, demo              bool
 	idleTimeout              time.Duration
 	aclCheckCmd              string
 	sessionRetentionDuration time.Duration
@@ -43,8 +42,6 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 		dbURL:                    c.String("db-conn"),
 		bindAddr:                 c.String("bind-address"),
 		nodeName:                 c.String("node-name"),
-		debug:                    c.Bool("debug"),
-		demo:                     c.Bool("demo"),
 		logsLocation:             c.String("logs-location"),
 		idleTimeout:              c.Duration("idle-timeout"),
 		aclCheckCmd:              c.String("acl-check-cmd"),
@@ -179,8 +176,8 @@ func server(c *serverConfig) (err error) {
 
 	for _, opt := range []gliderssh.Option{
 		// custom PublicKeyAuth handler
-		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.demo)),
-		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.demo)),
+		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName)),
+		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName)),
 		// retrieve sshportal SSH private key from database
 		bastion.PrivateKeyFromDB(db, c.aesKey),
 	} {

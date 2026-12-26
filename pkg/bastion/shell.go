@@ -78,8 +78,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 
 	cli.OsExiter = func(c int) {}
 	cli.HelpFlag = &cli.BoolFlag{
-		Name:   "help, h",
-		Hidden: true,
+		Name:    "help",
+		Aliases: []string{"h"},
+		Hidden:  true,
 	}
 
 	app := &cli.Command{
@@ -107,7 +108,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					Flags: []cli.Flag{
 						&cli.StringSliceFlag{Name: "hostgroup", Aliases: []string{"hg"}, Usage: "Assigns `HOSTGROUPS` to the acl"},
 						&cli.StringSliceFlag{Name: "usergroup", Aliases: []string{"ug"}, Usage: "Assigns `USERGROUP` to the acl"},
-						&cli.StringFlag{Name: "pattern", Usage: "Assigns a host pattern to the acl"},
+						&cli.StringFlag{Name: "pattern", Usage: "Not implemented yet (refused)", Hidden: true},
 						&cli.StringFlag{Name: FlagCommentName, Usage: FlagCommentUsage},
 						&cli.StringFlag{Name: "action", Usage: "Assigns the ACL action (allow,deny)", Value: string(dbmodels.ACLActionAllow)},
 						&cli.UintFlag{Name: "weight", Aliases: []string{"w"}, Usage: "Assigns the ACL weight (priority)"},
@@ -117,6 +118,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					Action: func(c context.Context, cmd *cli.Command) error {
 						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
 							return err
+						}
+						if cmd.IsSet("pattern") {
+							return errACLHostPattern
 						}
 
 						inception, err := parseOptionalTime(cmd.String("inception"))
@@ -129,14 +133,13 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 
 						acl := dbmodels.ACL{
-							Comment:     cmd.String(FlagCommentName),
-							HostPattern: cmd.String("pattern"),
-							UserGroups:  []*dbmodels.UserGroup{},
-							HostGroups:  []*dbmodels.HostGroup{},
-							Weight:      cmd.Uint("weight"),
-							Inception:   inception,
-							Expiration:  expiration,
-							Action:      cmd.String("action"),
+							Comment:    cmd.String(FlagCommentName),
+							UserGroups: []*dbmodels.UserGroup{},
+							HostGroups: []*dbmodels.HostGroup{},
+							Weight:     cmd.Uint("weight"),
+							Inception:  inception,
+							Expiration: expiration,
+							Action:     cmd.String("action"),
 						}
 						if acl.Action != string(dbmodels.ACLActionAllow) && acl.Action != string(dbmodels.ACLActionDeny) {
 							return fmt.Errorf("invalid action %q, allowed values: allow, deny", acl.Action)
@@ -159,8 +162,8 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if len(acl.UserGroups) == 0 {
 							return fmt.Errorf("an ACL must have at least one user group")
 						}
-						if len(acl.HostGroups) == 0 && acl.HostPattern == "" {
-							return fmt.Errorf("an ACL must have at least one host group or host pattern")
+						if len(acl.HostGroups) == 0 {
+							return fmt.Errorf("an ACL must have at least one host group")
 						}
 
 						if err := db.Create(&acl).Error; err != nil {
@@ -322,7 +325,8 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					ArgsUsage: "ACL...",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "action", Aliases: []string{"a"}, Usage: "Update action"},
-						&cli.StringFlag{Name: "pattern", Aliases: []string{"p"}, Usage: "Update host-pattern"},
+						&cli.StringFlag{Name: "pattern", Aliases: []string{"p"}, Usage: "Not implemented yet (refused)", Hidden: true},
+						&cli.BoolFlag{Name: "unset-pattern", Usage: "Remove the host pattern (host patterns are not implemented yet)"},
 						&cli.UintFlag{Name: "weight", Aliases: []string{"w"}, Usage: "Update weight"},
 						&cli.StringFlag{Name: "inception", Aliases: []string{"i"}, Usage: "Update inception date-time"},
 						&cli.BoolFlag{Name: "unset-inception", Usage: "Unset inception date-time"},
@@ -340,6 +344,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
 							return err
+						}
+						if cmd.IsSet("pattern") {
+							return errACLHostPattern
 						}
 
 						var acls []*dbmodels.ACL
@@ -360,16 +367,22 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							}
 
 							update := dbmodels.ACL{
-								Action:      cmd.String("action"),
-								HostPattern: cmd.String("pattern"),
-								Weight:      cmd.Uint("weight"),
-								Inception:   inception,
-								Expiration:  expiration,
-								Comment:     cmd.String(FlagCommentName),
+								Action:     cmd.String("action"),
+								Weight:     cmd.Uint("weight"),
+								Inception:  inception,
+								Expiration: expiration,
+								Comment:    cmd.String(FlagCommentName),
 							}
 							if err := model.Updates(update).Error; err != nil {
 								tx.Rollback()
 								return err
+							}
+
+							if cmd.Bool("unset-pattern") {
+								if err := model.Update("host_pattern", "").Error; err != nil {
+									tx.Rollback()
+									return err
+								}
 							}
 
 							if cmd.Bool("unset-inception") {
@@ -560,7 +573,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						// FIXME: tell the administrator to restart the server
 						// if the master host key changed
 
-						// FIXME: do everything in a transaction
 						tableNames := []string{
 							"acls",
 							"events",
@@ -858,7 +870,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if cmd.String("logging") != "" {
 							host.Logging = cmd.String("logging")
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.Host{}, "host", host.Name); err != nil {
+							return err
+						}
 
 						if _, err := govalidator.ValidateStruct(host); err != nil {
 							return err
@@ -1040,7 +1054,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								host.Comment,
 								hop,
 								host.Logging,
-								//FIXME: add some stats about last access time etc
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
@@ -1235,7 +1248,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(hostGroup); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.HostGroup{}, "host group", hostGroup.Name); err != nil {
+							return err
+						}
 
 						if err := db.Create(&hostGroup).Error; err != nil {
 							return err
@@ -1325,7 +1340,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							Align: tw.AlignCenter,
 						})
 						for _, hostGroup := range hostGroups {
-							// FIXME: add more stats (amount of hosts, linked usergroups, ...)
 							hostsCount := db.Model(hostGroup).Association("Hosts").Count()
 							aclsCount := db.Model(hostGroup).Association("ACLs").Count()
 							if err := table.Append(
@@ -1411,7 +1425,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					return err
 				}
 
-				fmt.Fprintf(s, "debug mode (server): %v\n", actx.debug)
 				hostname, _ := os.Hostname()
 				fmt.Fprintf(s, "Hostname: %s\n", hostname)
 				fmt.Fprintf(s, "Node name: %s\n", actx.nodeName)
@@ -1429,7 +1442,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					}
 				}
 				fmt.Fprintf(s, "CPUs: %d\n", runtime.NumCPU())
-				fmt.Fprintf(s, "Demo mode: %v\n", actx.demo)
 				fmt.Fprintf(s, "DB Driver: %s\n", actx.dbDriver)
 				fmt.Fprintf(s, "DB Conn: %s\n", actx.dbURL)
 				fmt.Fprintf(s, "Bind Address: %s\n", actx.bindAddr)
@@ -1446,11 +1458,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 				fmt.Fprintf(s, "GIT SHA: %s\n", gitSha)
 				fmt.Fprintf(s, "GIT Tag: %s\n", gitTag)
 
-				// FIXME: gormigrate version
-				// FIXME: add info about current server (network, cpu, ram, OS)
-				// FIXME: add info about current user
-				// FIXME: add active connections
-				// FIXME: stats
 				return nil
 			},
 		}, {
@@ -1507,7 +1514,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(key); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.SSHKey{}, "key", key.Name); err != nil {
+							return err
+						}
 
 						// save the key in database
 						if err := db.Create(&key).Error; err != nil {
@@ -1572,7 +1581,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(key); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.SSHKey{}, "key", key.Name); err != nil {
+							return err
+						}
 
 						// save the key in database
 						if err := db.Create(&key).Error; err != nil {
@@ -1694,7 +1705,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								utils.Time(key.UpdatedAt),
 								utils.Time(key.CreatedAt),
 								key.Comment,
-								//FIXME: add some stats
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
@@ -2012,6 +2022,14 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return err
 						}
 
+						var users []dbmodels.User
+						if err := dbmodels.UsersByIdentifiers(db, cmd.Args().Slice()).Find(&users).Error; err != nil {
+							return err
+						}
+						if err := checkAdminsLeft(db, userIDs(users)); err != nil {
+							return err
+						}
+
 						return dbmodels.UsersByIdentifiers(db, cmd.Args().Slice()).Unscoped().Delete(&dbmodels.User{}).Error
 					},
 				}, {
@@ -2037,14 +2055,21 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return err
 						}
 
-						// FIXME: check if unset-admin + user == myself
 						var users []dbmodels.User
 						if err := dbmodels.UsersByIdentifiers(db, cmd.Args().Slice()).Find(&users).Error; err != nil {
 							return err
 						}
 
-						if cmd.Bool("set-admin") && cmd.Bool("unset-admin") {
-							return fmt.Errorf("cannot use --set-admin and --unset-admin altogether")
+						var unassignedRoles []dbmodels.UserRole
+						if err := dbmodels.UserRolesByIdentifiers(db, cmd.StringSlice("unassign-role")).Find(&unassignedRoles).Error; err != nil {
+							return err
+						}
+						for _, role := range unassignedRoles {
+							if role.Name == UserAdminName {
+								if err := checkAdminsLeft(db, userIDs(users)); err != nil {
+									return err
+								}
+							}
 						}
 
 						if len(users) > 1 && cmd.String("email") != "" {
@@ -2163,8 +2188,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(userGroup); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
-						// FIXME: add myself to the new group
+						if err := checkNameAvailable(db, &dbmodels.UserGroup{}, "user group", userGroup.Name); err != nil {
+							return err
+						}
 
 						userGroup.Users = []*dbmodels.User{myself}
 
@@ -2270,7 +2296,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
-							// FIXME: add more stats (amount of users, linked usergroups, ...)
 						}
 						if err := table.Render(); err != nil {
 							return fmt.Errorf("table rendering failed: %v", err)
@@ -2516,7 +2541,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							if err := table.Append(
 								fmt.Sprintf("%d", userkey.ID),
 								email,
-								// FIXME: add fingerprint
 								utils.Time(userkey.UpdatedAt),
 								utils.Time(userkey.CreatedAt),
 								userkey.Comment,
@@ -2923,4 +2947,53 @@ func FetchPaginated[T any](
 	}
 
 	return results, nil
+}
+
+// checkNameAvailable returns a clear error when an object of the model's table
+// already has this name (instead of the error of the unique index).
+func checkNameAvailable(db *gorm.DB, model interface{}, kind, name string) error {
+	var count int64
+	if err := db.Unscoped().Model(model).Where("name = ?", name).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return fmt.Errorf("a %s named %q already exists", kind, name)
+	}
+	return nil
+}
+
+// checkAdminsLeft refuses to remove the users of userIDs, or their admin role,
+// when it would leave no admin: nobody could administrate sshportal anymore.
+func checkAdminsLeft(db *gorm.DB, userIDs []uint) error {
+	var admins []uint
+	if err := db.Table("user_user_roles").
+		Joins("JOIN user_roles ON user_roles.id = user_user_roles.user_role_id").
+		Where("user_roles.name = ?", UserAdminName).
+		Pluck("user_user_roles.user_id", &admins).Error; err != nil {
+		return err
+	}
+	removed := map[uint]bool{}
+	for _, id := range userIDs {
+		removed[id] = true
+	}
+	touched, left := false, 0
+	for _, id := range admins {
+		if removed[id] {
+			touched = true
+		} else {
+			left++
+		}
+	}
+	if touched && left == 0 {
+		return fmt.Errorf("this would leave no admin: give the admin role to another user first")
+	}
+	return nil
+}
+
+func userIDs(users []dbmodels.User) []uint {
+	ids := make([]uint, 0, len(users))
+	for _, user := range users {
+		ids = append(ids, user.ID)
+	}
+	return ids
 }

@@ -24,8 +24,7 @@ type Config struct {
 	Settings   []*Setting   `json:"settings"`
 	Events     []*Event     `json:"events"`
 	Sessions   []*Session   `json:"sessions"`
-	// FIXME: add latest migration
-	Date time.Time `json:"date"`
+	Date       time.Time    `json:"date"`
 }
 
 type Setting struct {
@@ -36,7 +35,6 @@ type Setting struct {
 
 // SSHKey defines a ssh client key (used by sshportal to connect to remote hosts)
 type SSHKey struct {
-	// FIXME: use uuid for ID
 	gorm.Model
 	Name        string  `valid:"required,length(1|255),unix_user" gorm:"index:uix_keys_name,unique"`
 	Type        string  `valid:"required"`
@@ -49,12 +47,11 @@ type SSHKey struct {
 }
 
 type Host struct {
-	// FIXME: use uuid for ID
 	gorm.Model
 	Name     string       `gorm:"index:uix_hosts_name,unique;type:varchar(255)" valid:"required,length(1|255)"`
-	Addr     string       `valid:"optional"` // FIXME: to be removed in a future version in favor of URL
-	User     string       `valid:"optional"` // FIXME: to be removed in a future version in favor of URL
-	Password string       `valid:"optional"` // FIXME: to be removed in a future version in favor of URL
+	Addr     string       `valid:"optional"` // legacy, replaced by URL
+	User     string       `valid:"optional"` // legacy, replaced by URL
+	Password string       `valid:"optional"` // legacy, replaced by URL
 	URL      string       `valid:"optional"`
 	SSHKey   *SSHKey      `gorm:"ForeignKey:SSHKeyID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"` // SSHKey used to connect by the client
 	SSHKeyID uint         `gorm:"index;default:NULL"`
@@ -83,7 +80,6 @@ type UserRole struct {
 }
 
 type User struct {
-	// FIXME: use uuid for ID
 	gorm.Model
 	Roles       []*UserRole  `gorm:"many2many:user_user_roles;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 	Email       string       `valid:"required,email"`
@@ -346,7 +342,6 @@ func HostByName(db *gorm.DB, name string) (*Host, error) {
 	var host Host
 	db.Preload("SSHKey").Where("name = ?", name).Find(&host)
 	if host.Name == "" {
-		// FIXME: add available hosts
 		return nil, fmt.Errorf("no such target: %q", name)
 	}
 	return &host, nil

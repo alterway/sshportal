@@ -33,7 +33,6 @@ type authContext struct {
 	dbDriver, dbURL string
 	bindAddr        string
 	nodeName        string
-	demo, debug     bool
 	authMethod      string
 	authSuccess     bool
 }
@@ -275,7 +274,7 @@ func ShellHandler(s gliderssh.Session, version, gitSha, gitTag string) {
 	panic("should not happen")
 }
 
-func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string, demo bool) gliderssh.PasswordHandler {
+func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string) gliderssh.PasswordHandler {
 	return func(ctx gliderssh.Context, pass string) bool {
 		actx := &authContext{
 			db:            db,
@@ -287,7 +286,6 @@ func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDrive
 			dbURL:         dbURL,
 			bindAddr:      bindAddr,
 			nodeName:      nodeName,
-			demo:          demo,
 			authMethod:    "password",
 		}
 		actx.authSuccess = actx.userType() == userTypeHealthcheck
@@ -317,7 +315,7 @@ func PrivateKeyFromDB(db *gorm.DB, aesKey string) func(*gliderssh.Server) error 
 	}
 }
 
-func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string, demo bool) gliderssh.PublicKeyHandler {
+func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string) gliderssh.PublicKeyHandler {
 	return func(ctx gliderssh.Context, key gliderssh.PublicKey) error {
 		actx := &authContext{
 			db:            db,
@@ -329,7 +327,6 @@ func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriv
 			dbURL:         dbURL,
 			bindAddr:      bindAddr,
 			nodeName:      nodeName,
-			demo:          demo,
 			authMethod:    "pubkey",
 			authSuccess:   true,
 		}

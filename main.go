@@ -40,7 +40,8 @@ func main() {
 			},
 			Flags: []cli.Flag{
 				&cli.StringFlag{
-					Name:    "bind-address, b",
+					Name:    "bind-address",
+					Aliases: []string{"b"},
 					Sources: cli.EnvVars("SSHPORTAL_BIND"),
 					Value:   ":2222",
 					Usage:   "SSH server bind address",
@@ -63,9 +64,11 @@ func main() {
 					Usage:   "GORM connection string",
 				},
 				&cli.BoolFlag{
-					Name:    "debug, D",
+					Name:    "debug",
+					Aliases: []string{"D"},
 					Sources: cli.EnvVars("SSHPORTAL_DEBUG"),
-					Usage:   "Display debug information",
+					Usage:   "No effect, kept for compatibility",
+					Hidden:  true,
 				},
 				&cli.StringFlag{
 					Name:    "aes-key",
@@ -125,9 +128,10 @@ func main() {
 			},
 			Flags: []cli.Flag{
 				&cli.StringFlag{
-					Name:  "addr, a",
-					Value: "localhost:2222",
-					Usage: "sshportal server address",
+					Name:    "addr",
+					Aliases: []string{"a"},
+					Value:   "localhost:2222",
+					Usage:   "sshportal server address",
 				},
 				&cli.StringFlag{
 					Name:    "db-driver",
@@ -142,12 +146,14 @@ func main() {
 					Usage:   "GORM connection string",
 				},
 				&cli.BoolFlag{
-					Name:  "wait, w",
-					Usage: "Loop indefinitely until sshportal is ready",
+					Name:    "wait",
+					Aliases: []string{"w"},
+					Usage:   "Loop indefinitely until sshportal is ready",
 				},
 				&cli.BoolFlag{
-					Name:  "quiet, q",
-					Usage: "Do not print errors, if any",
+					Name:    "quiet",
+					Aliases: []string{"q"},
+					Usage:   "Do not print errors, if any",
 				},
 			},
 		},
