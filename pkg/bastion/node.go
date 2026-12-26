@@ -110,7 +110,10 @@ func runningNodeVersions(db *gorm.DB, now time.Time) (map[string][]string, error
 
 // removeNodes deletes the nodes designated by name or ID, refusing (and
 // deleting none) if one of them is running: its heartbeat would register it
-// again. The sessions keep the name of their node.
+// again. Their sessions left active are closed (only an instance closes its
+// own, at its startup, and a removed one won't start again), without stop
+// date since the real end isn't known; the sessions keep the name of their
+// node.
 func removeNodes(db *gorm.DB, identifiers []string, now time.Time) error {
 	var nodes []dbmodels.Node
 	if err := dbmodels.GenericNameOrID(db, identifiers).Find(&nodes).Error; err != nil {
@@ -120,14 +123,26 @@ func removeNodes(db *gorm.DB, identifiers []string, now time.Time) error {
 		return fmt.Errorf("no such node: %s", strings.Join(identifiers, ", "))
 	}
 	ids := make([]uint, 0, len(nodes))
+	names := make([]string, 0, len(nodes))
 	for _, node := range nodes {
 		if nodeAlive(node, now) {
 			return fmt.Errorf("%s is running (last seen %s), stop it first",
 				node.Name, utils.RelTime(node.LastSeenAt, now, "ago", ""))
 		}
 		ids = append(ids, node.ID)
+		names = append(names, node.Name)
 	}
-	return db.Where("id IN ?", ids).Delete(&dbmodels.Node{}).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&dbmodels.Session{}).
+			Where("status = ? AND node IN ?", string(dbmodels.SessionStatusActive), names).
+			Updates(&dbmodels.Session{
+				Status: string(dbmodels.SessionStatusClosed),
+				ErrMsg: "the sshportal instance of the session was removed while the session was still active",
+			}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id IN ?", ids).Delete(&dbmodels.Node{}).Error
+	})
 }
 
 // countNodes counts the nodes of runningNodeVersions.

@@ -6,9 +6,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/alterway/sshportal/pkg/dbmodels"
+	"github.com/alterway/sshportal/pkg/utils"
 	gliderssh "github.com/tailscale/gliderssh"
 	"golang.org/x/crypto/ssh"
 	"gorm.io/gorm"
@@ -374,4 +376,21 @@ func StartSessionCleanupJob(db *gorm.DB, config SessionCleanupConfig) {
 			runSessionCleanup(db, config)
 		}
 	}()
+}
+
+// sessionDuration is the duration of a session shown by `session ls`: until
+// now while it is active, unknown when it was closed without stop date (by
+// the startup of its instance or the removal of its node: the real end isn't
+// known).
+func sessionDuration(session dbmodels.Session, now time.Time) string {
+	var end time.Time
+	switch {
+	case session.StoppedAt != nil && !session.StoppedAt.IsZero():
+		end = *session.StoppedAt
+	case session.Status == string(dbmodels.SessionStatusActive):
+		end = now
+	default:
+		return "unknown"
+	}
+	return strings.Replace(utils.RelTime(session.CreatedAt, end, "", ""), "now", "1 second", 1)
 }

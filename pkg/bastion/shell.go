@@ -2776,13 +2776,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							Align: tw.AlignCenter,
 						})
 						for _, session := range sessions {
-							var duration string
-							if session.StoppedAt == nil || session.StoppedAt.IsZero() {
-								duration = utils.RelTime(session.CreatedAt, time.Now(), "", "")
-							} else {
-								duration = utils.RelTime(session.CreatedAt, *session.StoppedAt, "", "")
-							}
-							duration = strings.Replace(duration, "now", "1 second", 1)
+							duration := sessionDuration(session, time.Now())
 							hostname := naMessage
 							if session.Host != nil {
 								hostname = session.Host.Name

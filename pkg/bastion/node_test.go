@@ -122,6 +122,18 @@ func TestRemoveNodes(t *testing.T) {
 		t.Errorf("removing an unknown node: no error")
 	}
 
+	// active sessions of the removed nodes are closed, not the others
+	active := string(dbmodels.SessionStatusActive)
+	for _, session := range []dbmodels.Session{
+		{Comment: "close", Status: active, Node: "stopped1"},
+		{Comment: "keep: running node", Status: active, Node: "running"},
+		{Comment: "keep: node not removed", Status: active, Node: "stopped3"},
+	} {
+		if err := db.Create(&session).Error; err != nil {
+			t.Fatalf("%v", err)
+		}
+	}
+
 	// by name and by ID
 	var stopped2 dbmodels.Node
 	if err := db.Where("name = ?", "stopped2").First(&stopped2).Error; err != nil {
@@ -132,6 +144,20 @@ func TestRemoveNodes(t *testing.T) {
 	}
 	if got := strings.Join(names(), " "); got != "running stopped3" {
 		t.Errorf("nodes after the removal: %s", got)
+	}
+	var stillActive []string
+	if err := db.Model(&dbmodels.Session{}).Where("status = ?", active).Order("comment").Pluck("comment", &stillActive).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if strings.Join(stillActive, ", ") != "keep: node not removed, keep: running node" {
+		t.Errorf("active sessions after the removal: %v", stillActive)
+	}
+	var closed dbmodels.Session
+	if err := db.Where("comment = ?", "close").First(&closed).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if closed.ErrMsg == "" || closed.StoppedAt != nil {
+		t.Errorf("session closed by the removal: %+v", closed)
 	}
 }
 

@@ -316,11 +316,11 @@ Host patterns are not implemented yet: `acl create` and `acl update` refuse the 
 
 | Command | Description |
 |---|---|
-| `session ls [--active]` | Lists the sessions, with their user, host, instance, status, start, duration and error. `--active` shows only the open ones. |
+| `session ls [--active]` | Lists the sessions, with their user, host, instance, status, start, duration and error. `--active` shows only the open ones. The duration is unknown for a session closed by the restart or the removal of its instance: its real end isn't known. |
 | `session inspect SESSION...` | Shows sessions, including the client address. |
 | `event ls`, `event inspect EVENT...` | Lists or shows the audit events: every shell command, and system events such as the startup of an instance. |
 | `node ls [--quiet]` | Lists the sshportal instances using the database. See [Several instances](#several-instances). |
-| `node rm NODE...` | Removes stopped instances from the list. |
+| `node rm NODE...` | Removes stopped instances from the list, and closes the sessions they left open. |
 
 ### config and others
 
@@ -405,7 +405,9 @@ FROM nodes WHERE last_seen_at > NOW() - INTERVAL 3 MINUTE;
 
 A result greater than 1 for more than a few minutes means that the versions differ. `NOW()` uses the time zone of the database; adapt the query if sshportal writes its dates in another one.
 
-An instance that no longer exists stays in the list as stopped. Remove it with `node rm`.
+An instance that no longer exists stays in the list as stopped, and the sessions it left open stay open. Remove it with `node rm`: this also closes its sessions.
+
+The instances compare the dates written by each other: keep their clocks in sync (NTP), and give them the same time zone. With MariaDB or MySQL and `loc=Local` in the connection string, as the packages do, the dates are stored without time zone. An instance whose clock or time zone differs can be shown as stopped while it runs.
 
 At startup, each instance applies the database migrations it knows. Upgrade one instance first, let it migrate the database, then upgrade the others.
 

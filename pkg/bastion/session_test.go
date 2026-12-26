@@ -3,6 +3,7 @@ package bastion // import "github.com/alterway/sshportal/pkg/bastion"
 import (
 	"os"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,5 +99,26 @@ func TestCleanupOldSessionsDisabled(t *testing.T) {
 
 	if deleted := cleanupOldSessions(db, SessionCleanupConfig{BatchSize: 3}); deleted != 0 {
 		t.Errorf("%d sessions deleted without retention, expected 0", deleted)
+	}
+}
+
+func TestSessionDuration(t *testing.T) {
+	now := time.Now()
+	start := now.Add(-2 * time.Hour)
+	stop := start.Add(10 * time.Minute)
+	closed, active := string(dbmodels.SessionStatusClosed), string(dbmodels.SessionStatusActive)
+	for _, tc := range []struct {
+		name     string
+		session  dbmodels.Session
+		expected string
+	}{
+		{"closed with stop date", dbmodels.Session{CreatedAt: start, StoppedAt: &stop, Status: closed}, "10 minutes"},
+		{"active", dbmodels.Session{CreatedAt: start, Status: active}, "2 hours"},
+		{"closed without stop date", dbmodels.Session{CreatedAt: start, Status: closed}, "unknown"},
+	} {
+		// RelTime ends with a space (empty label)
+		if got := strings.TrimSpace(sessionDuration(tc.session, now)); got != tc.expected {
+			t.Errorf("%s: %q, expected %q", tc.name, got, tc.expected)
+		}
 	}
 }
