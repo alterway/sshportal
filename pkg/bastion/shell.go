@@ -485,14 +485,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return err
 						}
 
-						if !cmd.Bool("decrypt") {
-							for _, host := range config.Hosts {
-								if err := crypto.EncryptField(actx.aesKey, &host.Password); err != nil {
-									return err
-								}
-							}
-						}
-
 						if err := dbmodels.UserKeysPreload(db).Find(&config.UserKeys).Error; err != nil {
 							return err
 						}
@@ -601,10 +593,10 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 						for _, host := range config.Hosts {
 							host := host
-							if !cmd.Bool("decrypt") {
-								if err := crypto.EncryptField(actx.aesKey, &host.Password); err != nil {
-									return err
-								}
+							// passwords are not supported anymore: dropped
+							// from the backups made before
+							if host.RemovePassword() {
+								fmt.Fprintf(s, "warning: host %q: password removed (not supported anymore), set a key with 'host update --key'\n", host.Name)
 							}
 							if err := tx.FirstOrCreate(&host).Error; err != nil {
 								tx.Rollback()
@@ -814,13 +806,12 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Commands: []*cli.Command{
 				{
 					Name:      "create",
-					ArgsUsage: "[scheme://]<user>[:<password>]@<host>[:<port>]",
+					ArgsUsage: "[ssh://]<user>@<host>[:<port>]",
 					Usage:     "Creates a new host",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Aliases: []string{"n"}, Usage: "Assigns a name to the host"},
-						&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "If present, sshportal will use password-based authentication"},
 						&cli.StringFlag{Name: FlagCommentName, Aliases: []string{"c"}},
-						&cli.StringFlag{Name: "key", Aliases: []string{"k"}, Usage: "`KEY` to use for authentication"},
+						&cli.StringFlag{Name: "key", Aliases: []string{"k"}, Usage: "`KEY` to use for authentication (default: \"default\")"},
 						&cli.StringFlag{Name: "hop", Aliases: []string{"o"}, Usage: "Hop to use for connecting to the server"},
 						&cli.StringFlag{Name: "logging", Aliases: []string{"l"}, Usage: "Logging mode (disabled, input, everything)"},
 						&cli.StringSliceFlag{Name: "group", Aliases: []string{"g"}, Usage: "Assigns the host to `HOSTGROUPS` (default: \"default\")"},
@@ -841,9 +832,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						host := &dbmodels.Host{
 							URL:     u.String(),
 							Comment: cmd.String(FlagCommentName),
-						}
-						if cmd.String("password") != "" {
-							host.Password = cmd.String("password")
 						}
 						matched, err := regexp.MatchString(`^([0-9]{1,3}.){3}.([0-9]{1,3})$`, host.Hostname())
 						if err != nil {
@@ -879,16 +867,14 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 
 						inputKey := cmd.String("key")
-						if inputKey == "" && host.Password == "" {
+						if inputKey == "" {
 							inputKey = "default"
 						}
-						if inputKey != "" {
-							var key dbmodels.SSHKey
-							if err := dbmodels.SSHKeysByIdentifiers(db, []string{inputKey}).First(&key).Error; err != nil {
-								return err
-							}
-							host.SSHKeyID = key.ID
+						var key dbmodels.SSHKey
+						if err := dbmodels.SSHKeysByIdentifiers(db, []string{inputKey}).First(&key).Error; err != nil {
+							return err
 						}
+						host.SSHKeyID = key.ID
 
 						// host group
 						inputGroups := cmd.StringSlice("group")
@@ -896,11 +882,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							inputGroups = []string{"default"}
 						}
 						if err := dbmodels.HostGroupsByIdentifiers(db, inputGroups).Find(&host.Groups).Error; err != nil {
-							return err
-						}
-
-						// encrypt
-						if err := crypto.EncryptField(actx.aesKey, &host.Password); err != nil {
 							return err
 						}
 
@@ -915,7 +896,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					Usage:     "Shows detailed information on one or more hosts",
 					ArgsUsage: "HOST...",
 					Flags: []cli.Flag{
-						&cli.BoolFlag{Name: "decrypt", Usage: "Decrypt sensitive data"},
+						&cli.BoolFlag{Name: "decrypt", Usage: "No effect (host passwords are not supported anymore), kept for compatibility", Hidden: true},
 					},
 					Action: func(c context.Context, cmd *cli.Command) error {
 						if cmd.NArg() < 1 {
@@ -934,14 +915,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						} else {
 							if err := dbmodels.HostsByIdentifiers(db.Preload("Groups"), cmd.Args().Slice()).Find(&hosts).Error; err != nil {
 								return err
-							}
-						}
-
-						if cmd.Bool("decrypt") {
-							for _, host := range hosts {
-								if err := crypto.DecryptField(actx.aesKey, &host.Password); err != nil {
-									return fmt.Errorf("failed to decrypt Password of '%s' | %v", host.Name, err)
-								}
 							}
 						}
 
@@ -2867,6 +2840,8 @@ func wrapText(in string, length int) string {
 	return in[0:length-3] + "..."
 }
 
+// parseInputURL parses the connection URL of a host: ssh only (the scheme is
+// optional), and without password since sshportal connects with a key.
 func parseInputURL(input string) (*url.URL, error) {
 	if !strings.Contains(input, "://") {
 		input = "ssh://" + input
@@ -2874,6 +2849,14 @@ func parseInputURL(input string) (*url.URL, error) {
 	u, err := url.Parse(input)
 	if err != nil {
 		return nil, err
+	}
+	if dbmodels.BastionScheme(u.Scheme) != dbmodels.BastionSchemeSSH {
+		return nil, fmt.Errorf("unsupported scheme %q: only ssh is supported", u.Scheme)
+	}
+	if u.User != nil {
+		if _, set := u.User.Password(); set {
+			return nil, fmt.Errorf("passwords are not supported in the URL: sshportal connects to the hosts with a key (--key)")
+		}
 	}
 	return u, nil
 }

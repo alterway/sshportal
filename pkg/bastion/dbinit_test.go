@@ -126,3 +126,51 @@ func TestDefaultObjectsOnlyInNewDatabase(t *testing.T) {
 		t.Errorf("host key not created again")
 	}
 }
+
+// Migration 37 deletes the passwords of the hosts, removed hosts included.
+func TestMigrationRemoveHostPasswords(t *testing.T) {
+	db, tmpDir, err := SetupBase("")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	hosts := []dbmodels.Host{
+		{Name: "url", URL: "ssh://root:secret@example.org:2222"},
+		{Name: "column", URL: "ssh://root@example.org", Password: "secret"},
+		{Name: "legacy", Addr: "example.org:22", User: "root", Password: "secret"},
+		{Name: "removed", URL: "ssh://root:secret@example.org"},
+		{Name: "key", URL: "ssh://root@example.org"},
+	}
+	for i := range hosts {
+		if err := db.Create(&hosts[i]).Error; err != nil {
+			t.Fatalf("create host: %v", err)
+		}
+	}
+	if err := db.Delete(&hosts[3]).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if err := db.Exec("DELETE FROM migrations WHERE id = ?", "37").Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if err := DBInit(db, "", "test"); err != nil {
+		t.Fatalf("%v", err)
+	}
+
+	var after []dbmodels.Host
+	if err := db.Unscoped().Order("id").Find(&after).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	want := map[string]string{
+		"url":     "ssh://root@example.org:2222",
+		"column":  "ssh://root@example.org",
+		"legacy":  "",
+		"removed": "ssh://root@example.org",
+		"key":     "ssh://root@example.org",
+	}
+	for _, host := range after {
+		if host.Password != "" || host.URL != want[host.Name] {
+			t.Errorf("host %q: url %q, password %q", host.Name, host.URL, host.Password)
+		}
+	}
+}

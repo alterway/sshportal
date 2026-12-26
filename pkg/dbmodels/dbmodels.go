@@ -51,7 +51,7 @@ type Host struct {
 	Name     string       `gorm:"index:uix_hosts_name,unique;type:varchar(255)" valid:"required,length(1|255)"`
 	Addr     string       `valid:"optional"` // legacy, replaced by URL
 	User     string       `valid:"optional"` // legacy, replaced by URL
-	Password string       `valid:"optional"` // legacy, replaced by URL
+	Password string       `valid:"optional"` // legacy, no longer used: password authentication was removed (emptied by migration 37, see RemovePassword)
 	URL      string       `valid:"optional"`
 	SSHKey   *SSHKey      `gorm:"ForeignKey:SSHKeyID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"` // SSHKey used to connect by the client
 	SSHKeyID uint         `gorm:"index;default:NULL"`
@@ -246,9 +246,6 @@ func (host *Host) String() string {
 	if host.URL != "" {
 		return host.URL
 	} else if host.Addr != "" { // to be removed in a future version in favor of URL
-		if host.Password != "" {
-			return fmt.Sprintf("ssh://%s:%s@%s", host.User, strings.Repeat("*", 4), host.Addr)
-		}
 		return fmt.Sprintf("ssh://%s@%s", host.User, host.Addr)
 	}
 	return ""
@@ -291,20 +288,28 @@ func (host *Host) Username() string {
 	}
 	return "root"
 }
-func (host *Host) Passwd() string {
+
+// RemovePassword removes the password of the host, from the legacy Password
+// field and from the URL (ssh://user:password@host), since sshportal only
+// connects to the hosts with a key. It returns whether the host had one; an
+// unparsable URL is left unchanged.
+func (host *Host) RemovePassword() bool {
+	changed := false
+	if host.Password != "" {
+		host.Password = ""
+		changed = true
+	}
 	if host.URL != "" {
 		u, err := url.Parse(host.URL)
-		if err != nil {
-			return ""
+		if err == nil && u.User != nil {
+			if _, set := u.User.Password(); set {
+				u.User = url.User(u.User.Username())
+				host.URL = u.String()
+				changed = true
+			}
 		}
-		if u.User != nil {
-			password, _ := u.User.Password()
-			return password
-		}
-	} else if host.Password != "" { // to be removed in a future version in favor of URL
-		return host.Password
 	}
-	return ""
+	return changed
 }
 func (host *Host) Port() uint64 {
 	var portString string
@@ -360,11 +365,8 @@ func (host *Host) ClientConfig(hk ssh.HostKeyCallback) (*ssh.ClientConfig, error
 		}
 		config.Auth = append(config.Auth, ssh.PublicKeys(signer))
 	}
-	if host.Passwd() != "" {
-		config.Auth = append(config.Auth, ssh.Password(host.Passwd()))
-	}
 	if len(config.Auth) == 0 {
-		return nil, fmt.Errorf("no valid authentication method for host %q", host.Name)
+		return nil, fmt.Errorf("no key set for host %q (password authentication is not supported)", host.Name)
 	}
 	return &config, nil
 }

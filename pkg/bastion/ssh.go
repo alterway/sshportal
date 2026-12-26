@@ -205,9 +205,6 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 func bastionClientConfig(ctx gliderssh.Context, host *dbmodels.Host) (*ssh.ClientConfig, error) {
 	actx := ctx.Value(authContextKey).(*authContext)
 
-	if err := crypto.DecryptField(actx.aesKey, &host.Password); err != nil {
-		return nil, err
-	}
 	if host.SSHKey != nil {
 		if err := crypto.DecryptField(actx.aesKey, &host.SSHKey.PrivKey); err != nil {
 			return nil, err

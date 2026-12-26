@@ -92,3 +92,27 @@ func TestWarnACLHostPatterns(t *testing.T) {
 		t.Errorf("no warning for an ACL with a host pattern: %q", buf.String())
 	}
 }
+
+func TestParseInputURL(t *testing.T) {
+	valid := map[string]string{
+		"root@example.org":            "ssh://root@example.org",
+		"ssh://root@example.org:2222": "ssh://root@example.org:2222",
+		"example.org":                 "ssh://example.org",
+	}
+	for input, want := range valid {
+		u, err := parseInputURL(input)
+		if err != nil || u.String() != want {
+			t.Errorf("%q: %v, %v", input, u, err)
+		}
+	}
+	for _, input := range []string{
+		"telnet://root@example.org",
+		"http://example.org",
+		"root:secret@example.org",
+		"ssh://root:@example.org",
+	} {
+		if _, err := parseInputURL(input); err == nil {
+			t.Errorf("%q accepted", input)
+		}
+	}
+}

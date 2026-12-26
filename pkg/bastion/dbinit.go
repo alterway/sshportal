@@ -141,6 +141,13 @@ func DBInit(db *gorm.DB, aesKey, node string) error {
 			},
 			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
 		},
+		{
+			// password authentication to the hosts removed: the passwords
+			// are deleted from the database (see removeHostPasswords)
+			ID:       "37",
+			Migrate:  removeHostPasswords,
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
 	}
 	LastMigrationID = migrations[len(migrations)-1].ID
 	m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
@@ -398,16 +405,13 @@ func randStringBytes(n int) (string, error) {
 
 func MigrateToGCMCipher(db *gorm.DB, aesKey string) error {
 	var sshKeys []*dbmodels.SSHKey
-	var hosts []*dbmodels.Host
 
 	if aesKey == "" {
 		return nil
 	}
 
-	if err := db.Where("password <> ''").Find(&hosts).Error; err != nil {
-		return err
-	}
-
+	// the passwords of the hosts are not re-encrypted: they are deleted by
+	// migration 37 (see removeHostPasswords)
 	if err := db.Find(&sshKeys).Error; err != nil {
 		return err
 	}
@@ -454,39 +458,9 @@ func MigrateToGCMCipher(db *gorm.DB, aesKey string) error {
 		}
 	}
 
-	// If we are here this means there is no GCM encrypted fields (we abort above if we
-	// find a AES-GCM encrypted field)
-	//
-	// We can't really test if we are decrypting the CFB-encrypted Password field with
-	// the right AES key so if you only have CFB-encrypted Passwords in your SSHportal
-	// DB and you run v1.29.0 AND provide a bad --aes-key then your passwords will be lost!
-	// If you have at least one encrypted SSH key the problem will be detected above
-	for _, h := range hosts {
-
-		pwdDecryptedWithCfb, err := crypto.DecryptCFBField(aesKey, h.Password)
-		if err != nil {
-			log.Printf("warn(MigrateToGCMCipher): failed to decrypt Password of Host %s | %v", h.Name, err)
-			return nil
-		}
-
-		if pwdDecryptedWithCfb != h.Password {
-			h.Password = pwdDecryptedWithCfb
-		}
-
-		if err := crypto.EncryptField(aesKey, &h.Password); err != nil {
-			return fmt.Errorf("failed to reencrypt Password of Host %s: %v", h.Name, err)
-		}
-	}
-
 	// We only update the DB now to prevent encryption of plaintext field with a bad
 	// AES key (which could be detected too late if done in the first loop)
 	err := db.Transaction(func(tx *gorm.DB) error {
-		for _, h := range hosts {
-			err := tx.Model(hosts).Where("id = ?", h.ID).Update("password", h.Password).Error
-			if err != nil {
-				return fmt.Errorf("failed to update password of Host '%s' in DB | %v", h.Name, err)
-			}
-		}
 		for _, k := range sshKeys {
 			err := tx.Model(sshKeys).Where("id = ?", k.ID).Update("priv_key", k.PrivKey).Error
 			if err != nil {
@@ -502,6 +476,37 @@ func MigrateToGCMCipher(db *gorm.DB, aesKey string) error {
 		log.Printf("info: CFB encrypted fields have been re-encrypted with AES-GCM")
 	}
 
+	return nil
+}
+
+// removeHostPasswords deletes the passwords of the hosts (legacy password
+// column and ssh://user:password@host URLs), removed hosts included: sshportal
+// only connects to the hosts with a key. The column is kept, emptied, so that
+// the schema and the backups don't change. A host left without key can't be
+// reached until one is set (host update --key).
+func removeHostPasswords(tx *gorm.DB) error {
+	var hosts []*dbmodels.Host
+	if err := tx.Unscoped().Select("id", "name", "password", "url", "ssh_key_id", "deleted_at").
+		Where("password <> '' OR url LIKE ?", "%:%@%").Find(&hosts).Error; err != nil {
+		return err
+	}
+	for _, host := range hosts {
+		if !host.RemovePassword() {
+			continue
+		}
+		if err := tx.Unscoped().Model(&dbmodels.Host{}).Where("id = ?", host.ID).
+			Updates(map[string]interface{}{"password": host.Password, "url": host.URL}).Error; err != nil {
+			return fmt.Errorf("failed to remove the password of host %q: %v", host.Name, err)
+		}
+		if host.DeletedAt.Valid {
+			continue
+		}
+		if host.SSHKeyID == 0 {
+			log.Printf("warning: host %q: password removed (password authentication is not supported anymore) and no key set: it can't be reached until one is set with 'host update --key'", host.Name)
+		} else {
+			log.Printf("warning: host %q: password removed (password authentication is not supported anymore), its key is used", host.Name)
+		}
+	}
 	return nil
 }
 

@@ -52,7 +52,7 @@ So `ssh -p 2222 web1@portal` opens a session on the host named `web1`, and `ssh 
 The main objects, all stored in the database:
 
 - Users are identified by their SSH public keys (user keys). A user can have several keys.
-- Hosts are the servers behind the bastion. Each host has a connection URL and a key (or a password) that sshportal uses to log in to it.
+- Hosts are the servers behind the bastion. Each host has a connection URL and a key that sshportal uses to log in to it (password authentication to the hosts is not supported).
 - Keys are the private keys sshportal uses to log in to the hosts. Two keys are created with a new database: `default`, used for the hosts, and `host`, the identity of the sshportal server itself.
 - User groups and host groups gather users and hosts. Everything starts in a group named `default`.
 - ACLs link user groups to host groups and allow or deny access.
@@ -66,7 +66,7 @@ When the database is new (it has no user yet), sshportal creates:
 - an ACL allowing the `default` user group to reach the `default` host group;
 - the first user. It is named after the system user running the server (`root` if it can't be found, `sshportal` with the packages), it has the `admin` role, and its invitation token is printed in the logs. To choose this token, for an automated installation for example, set the `SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN` environment variable before the first start. Keep it secret: it gives the admin account to whoever uses it first.
 
-These objects are not created again afterwards: you can remove or rename them. Without the `default` key, `host create` needs `--key` or `--password`. Without the `default` groups, `host create` and `user invite` without `--group` create the host or the user in no group, so without any access.
+These objects are not created again afterwards: you can remove or rename them. Without the `default` key, `host create` needs `--key`. Without the `default` groups, `host create` and `user invite` without `--group` create the host or the user in no group, so without any access.
 
 The `host` key is the exception: sshportal can't start without it. If it is missing, a new one is generated at startup, with a warning in the logs, and the SSH clients see a changed host key. Don't remove it.
 
@@ -199,7 +199,7 @@ Demo:
 | `--bind-address`, `-b` | `SSHPORTAL_BIND` | `:2222` | Address and port the SSH server listens on. |
 | `--db-driver` | `SSHPORTAL_DB_DRIVER` | `sqlite3` | Database type: `sqlite3`, `mysql` (also for MariaDB) or `postgres`. |
 | `--db-conn` | `SSHPORTAL_DATABASE_URL` | `./sshportal.db?_fk=1` | Database connection string. With MySQL or MariaDB, add `parseTime=true`, for example `user:pass@tcp(host:3306)/sshportal?charset=utf8&parseTime=true&loc=Local`. |
-| `--aes-key` | `SSHPORTAL_AES_KEY` | none | Key used to encrypt the passwords and private keys stored in the database. 16, 24 or 32 characters. The passwords and keys saved while it is set are encrypted; those saved before stay in clear. Keep it safe: without it, the encrypted data can't be read. |
+| `--aes-key` | `SSHPORTAL_AES_KEY` | none | Key used to encrypt the private keys stored in the database. 16, 24 or 32 characters. The keys saved while it is set are encrypted; those saved before stay in clear. Keep it safe: without it, the encrypted data can't be read. |
 | `--logs-location` | `SSHPORTAL_LOGS_LOCATION` | `./log` | Directory of the session recordings. |
 | `--node-name` | `SSHPORTAL_NODE_NAME` | the host name | Name of this instance, recorded with its sessions. See [Several instances](#several-instances). |
 | `--idle-timeout` | none | `0` | Closes the connections inactive for this long, for example `30m`. `0` disables it. |
@@ -273,9 +273,9 @@ The `ls` commands share these options: `--latest` (`-l`) shows only the most rec
 
 | Command | Description |
 |---|---|
-| `host create [options] [ssh://]<user>[:<password>]@<host>[:<port>]` | Adds a host. Options: `--name`, `--password` (log in with a password instead of a key), `--key` (key to use, `default` if not set), `--hop` (another host to go through to reach this one), `--logging` (see [Session recording](#session-recording-and-retention)), `--group` (host groups, repeatable), `--comment`. |
+| `host create [options] [ssh://]<user>@<host>[:<port>]` | Adds a host. Only the `ssh` scheme is accepted, and no password in the URL. Options: `--name`, `--key` (key to use, `default` if not set), `--hop` (another host to go through to reach this one), `--logging` (see [Session recording](#session-recording-and-retention)), `--group` (host groups, repeatable), `--comment`. |
 | `host update [options] HOST...` | Changes hosts. Options: `--name`, `--url`, `--key`, `--hop`, `--unset-hop`, `--logging`, `--assign-group`, `--unassign-group`, `--comment`, and `--reset` to forget the host key learned at the first connection (needed after the host's key changed). |
-| `host ls`, `host inspect [--decrypt] HOST...`, `host rm HOST...` | Lists, shows or removes hosts. `--decrypt` shows the passwords in clear. |
+| `host ls`, `host inspect HOST...`, `host rm HOST...` | Lists, shows or removes hosts. |
 
 The SSH key of a host is learned at the first connection, then checked at the next ones, for all users.
 
@@ -357,7 +357,7 @@ ssh -p 2222 sshportal@portal config backup > sshportal.bkp
 ssh -p 2222 sshportal@portal config restore --confirm < sshportal.bkp
 ```
 
-Options of `config backup`: `--indent` for readable JSON, `--decrypt` to export the passwords and private keys in clear, `--ignore-events` to leave out the audit events. `config restore` shows what the backup contains and changes nothing without `--confirm`; `--decrypt` restores the sensitive data without encrypting it.
+Options of `config backup`: `--indent` for readable JSON, `--decrypt` to export the private keys in clear, `--ignore-events` to leave out the audit events. `config restore` shows what the backup contains and changes nothing without `--confirm`; `--decrypt` restores the private keys without encrypting them. The host passwords of an older backup are dropped, with a warning.
 
 Also back up the database itself, for example:
 
@@ -453,11 +453,11 @@ ssh web1@portal
 - A single static binary, with no runtime dependency.
 - Data stored in SQLite, MariaDB, MySQL or PostgreSQL.
 - Several instances can share one database.
-- Connection to the hosts with a key or a password, directly or through another host (hop).
+- Connection to the hosts with a key, directly or through another host (hop).
 - Users, user keys (several per user), hosts, keys, groups, ACLs with validity dates, roles.
 - User invitations: users link their own public key.
 - Generation of the command that installs a key on a host.
-- Passwords and private keys encrypted in the database.
+- Private keys encrypted in the database.
 - Host keys learned at the first connection and shared by all users.
 - Session list, audit log of every shell command, recording of the terminal sessions and tunnels.
 - Administration from an interactive shell, or one command at a time.
@@ -468,7 +468,8 @@ ssh web1@portal
 - Does not work with [mosh](https://mosh.org/).
 - A user can't reach a host that has the same name as the user: the shell opens instead. Rename the user or the host.
 - A host can't be named `healthcheck`.
-- Only the `ssh` scheme is supported in the host URLs.
+- Only the `ssh` scheme is supported in the host URLs (telnet was removed).
+- No password authentication to the hosts: a key only. When upgrading, the passwords stored for the hosts (`--password` or in the URL) are deleted from the database, with a warning in the logs for each host; a host without key can't be reached until one is set with `host update --key`.
 - ACL host patterns are not implemented.
 - An open session can't be closed from the shell.
 
