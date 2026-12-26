@@ -89,6 +89,17 @@ func DBInit(db *gorm.DB, aesKey string) error {
 			},
 			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
 		},
+		{
+			// indexes of the sessions table (see dbmodels.Session); only the
+			// missing ones, without AutoMigrate (no column change), so that
+			// they can be created beforehand on a big table (e.g. online, node
+			// by node on a Galera cluster)
+			ID: "34",
+			Migrate: func(tx *gorm.DB) error {
+				return createMissingIndexes(tx, &dbmodels.Session{}, dbmodels.SessionIndexes)
+			},
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
 	})
 
 	// Only runs if the `migrations` table is empty (fresh install):
@@ -150,6 +161,20 @@ func DBInit(db *gorm.DB, aesKey string) error {
 		Status: string(dbmodels.SessionStatusClosed),
 		ErrMsg: "sshportal was halted while the connection was still active",
 	}).Error
+}
+
+func createMissingIndexes(db *gorm.DB, model interface{}, names []string) error {
+	migrator := db.Migrator()
+	for _, name := range names {
+		if migrator.HasIndex(model, name) {
+			continue
+		}
+		log.Printf("info: creating index %s (may take a while on a big table)", name)
+		if err := migrator.CreateIndex(model, name); err != nil {
+			return fmt.Errorf("create index %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 func ensureRoles(db *gorm.DB, names ...string) error {

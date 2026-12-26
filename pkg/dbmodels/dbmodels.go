@@ -122,16 +122,35 @@ type ACL struct {
 	Expiration  *time.Time
 }
 
+// Session indexes: the sessions table grows with every connection, so that
+// the queries on it must not scan it (startup closing of the active sessions,
+// cleanup of the closed ones, listing by date); created by migration 34 on
+// existing databases (unless already there, so that they can be created
+// beforehand without locking a big table, see SessionIndexes).
 type Session struct {
-	gorm.Model
-	StoppedAt *time.Time `sql:"index" valid:"optional"`
-	Status    string     `valid:"required"`
-	User      *User      `gorm:"ForeignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
-	Host      *Host      `gorm:"ForeignKey:HostID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
-	UserID    uint       `valid:"optional" gorm:"default:NULL"`
-	HostID    uint       `valid:"optional" gorm:"default:NULL"`
-	ErrMsg    string     `valid:"optional"`
-	Comment   string     `valid:"optional"`
+	// gorm.Model's fields, to index CreatedAt
+	ID        uint           `gorm:"primarykey"`
+	CreatedAt time.Time      `gorm:"index"`
+	UpdatedAt time.Time      ``
+	DeletedAt gorm.DeletedAt `gorm:"index"`
+	StoppedAt *time.Time     `gorm:"index;index:idx_sessions_status_stopped_at,priority:2" valid:"optional"`
+	// size: the varchar(255) of the databases created by gorm v1 (an indexed
+	// string without size would be a varchar(191) with MySQL)
+	Status  string `gorm:"size:255;index:idx_sessions_status_stopped_at,priority:1" valid:"required"`
+	User    *User  `gorm:"ForeignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
+	Host    *Host  `gorm:"ForeignKey:HostID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
+	UserID  uint   `valid:"optional" gorm:"default:NULL"`
+	HostID  uint   `valid:"optional" gorm:"default:NULL"`
+	ErrMsg  string `valid:"optional"`
+	Comment string `valid:"optional"`
+}
+
+// SessionIndexes are the indexes of the sessions table, by name (see Session).
+var SessionIndexes = []string{
+	"idx_sessions_created_at",
+	"idx_sessions_deleted_at",
+	"idx_sessions_stopped_at",
+	"idx_sessions_status_stopped_at",
 }
 
 type Event struct {

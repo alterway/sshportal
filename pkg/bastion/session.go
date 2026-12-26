@@ -281,8 +281,13 @@ func cleanupOldSessions(db *gorm.DB, retentionDuration time.Duration) {
 		return
 	}
 	threshold := time.Now().Add(-retentionDuration)
+	// COALESCE(stopped_at, updated_at) < threshold, written so that the
+	// (status, stopped_at) index is used instead of a full scan
 	result := db.Unscoped().
-		Where("status = ? AND COALESCE(stopped_at, updated_at) < ?", string(dbmodels.SessionStatusClosed), threshold).Delete(&dbmodels.Session{})
+		Where(
+			"status = ? AND (stopped_at < ? OR (stopped_at IS NULL AND updated_at < ?))",
+			string(dbmodels.SessionStatusClosed), threshold, threshold,
+		).Delete(&dbmodels.Session{})
 	if result.Error != nil {
 		log.Printf("Error: failed to cleanup old sessions: %v", result.Error)
 		return
