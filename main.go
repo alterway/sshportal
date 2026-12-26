@@ -95,6 +95,18 @@ func main() {
 					Value:   12 * time.Hour,
 					Usage:   "How often to run the closed sessions cleanup job (Go duration string).Set 0 to disable cleanup",
 				},
+				&cli.IntFlag{
+					Name:    "session-cleanup-batch-size",
+					Sources: cli.EnvVars("SSHPORTAL_SESSION_CLEANUP_BATCH_SIZE"),
+					Value:   5000,
+					Usage:   "Number of closed sessions deleted per transaction by the cleanup job (at most 10000 advised). Set 0 to delete them in a single transaction",
+				},
+				&cli.DurationFlag{
+					Name:    "session-cleanup-batch-pause",
+					Sources: cli.EnvVars("SSHPORTAL_SESSION_CLEANUP_BATCH_PAUSE"),
+					Value:   200 * time.Millisecond,
+					Usage:   "Pause between two batches of the closed sessions cleanup job (Go duration string), to spare the database and its replication",
+				},
 			},
 		},
 		{

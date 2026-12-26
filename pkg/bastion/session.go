@@ -274,42 +274,104 @@ func (discardWriteCloser) Close() error {
 	return nil
 }
 
+// SessionCleanupConfig configures the periodic cleanup of the closed sessions.
+type SessionCleanupConfig struct {
+	// Interval between two cleanups (0 to disable them)
+	Interval time.Duration
+	// Retention of the closed sessions
+	Retention time.Duration
+	// BatchSize: sessions deleted per transaction (0 for a single DELETE)
+	BatchSize int
+	// BatchPause between two batches
+	BatchPause time.Duration
+}
+
+// cleanupProgressEvery: number of deleted sessions between two progress logs
+const cleanupProgressEvery = 100000
+
 // Sessions are already logged (audit logs + session logs)
-// so there is no need to keep them in DB indefinitely
-func cleanupOldSessions(db *gorm.DB, retentionDuration time.Duration) {
-	if retentionDuration <= 0 {
-		return
+// so there is no need to keep them in DB indefinitely.
+//
+// They are deleted by batches, each in its own transaction, so that a big
+// cleanup (the first one on an old database) doesn't make a huge transaction
+// (on a Galera cluster, a huge writeset blocking or failing the replication);
+// a cleanup interrupted (sshportal stopped) only rolls back its current batch
+// and is finished by the next one. Returns the number of deleted sessions.
+func cleanupOldSessions(db *gorm.DB, config SessionCleanupConfig) int64 {
+	if config.Retention <= 0 {
+		return 0
 	}
-	threshold := time.Now().Add(-retentionDuration)
+	threshold := time.Now().Add(-config.Retention)
 	// COALESCE(stopped_at, updated_at) < threshold, written so that the
 	// (status, stopped_at) index is used instead of a full scan
-	result := db.Unscoped().
-		Where(
+	expired := func() *gorm.DB {
+		return db.Unscoped().Model(&dbmodels.Session{}).Where(
 			"status = ? AND (stopped_at < ? OR (stopped_at IS NULL AND updated_at < ?))",
 			string(dbmodels.SessionStatusClosed), threshold, threshold,
-		).Delete(&dbmodels.Session{})
-	if result.Error != nil {
-		log.Printf("Error: failed to cleanup old sessions: %v", result.Error)
-		return
+		)
 	}
-	if result.RowsAffected > 0 {
-		log.Printf("info: cleaned up %d session(s) older than %v", result.RowsAffected, retentionDuration)
+
+	var total int64
+	if config.BatchSize <= 0 {
+		result := expired().Delete(&dbmodels.Session{})
+		if result.Error != nil {
+			log.Printf("Error: failed to cleanup old sessions: %v", result.Error)
+			return 0
+		}
+		total = result.RowsAffected
+	} else {
+		nextProgress := int64(cleanupProgressEvery)
+		for {
+			// ids first, then a DELETE on them: LIMIT in a DELETE or in an
+			// IN (subquery) isn't supported by every database; no ORDER BY,
+			// so that the database stops at the first matching rows
+			var ids []uint
+			if err := expired().Limit(config.BatchSize).Pluck("id", &ids).Error; err != nil {
+				log.Printf("Error: failed to cleanup old sessions (after %d deleted): %v", total, err)
+				break
+			}
+			if len(ids) == 0 {
+				break
+			}
+			result := db.Unscoped().Where("id IN ?", ids).Delete(&dbmodels.Session{})
+			if result.Error != nil {
+				log.Printf("Error: failed to cleanup old sessions (after %d deleted): %v", total, result.Error)
+				break
+			}
+			total += result.RowsAffected
+			if len(ids) < config.BatchSize {
+				break
+			}
+			if total >= nextProgress {
+				log.Printf("info: cleaning up old sessions: %d deleted so far", total)
+				nextProgress = total + cleanupProgressEvery
+			}
+			time.Sleep(config.BatchPause)
+		}
+	}
+	return total
+}
+
+// runSessionCleanup runs one cleanup of the old sessions and logs its result.
+func runSessionCleanup(db *gorm.DB, config SessionCleanupConfig) {
+	if total := cleanupOldSessions(db, config); total > 0 {
+		log.Printf("info: cleaned up %d session(s) older than %v", total, config.Retention)
 	}
 }
 
-func StartSessionCleanupJob(db *gorm.DB, interval time.Duration, retentionDuration time.Duration) {
-	if interval <= 0 {
-		log.Printf("info: session cleanup disabled (interval=%v)", interval)
+func StartSessionCleanupJob(db *gorm.DB, config SessionCleanupConfig) {
+	if config.Interval <= 0 {
+		log.Printf("info: session cleanup disabled (interval=%v)", config.Interval)
 		return
 	}
 
 	go func() {
-		cleanupOldSessions(db, retentionDuration)
+		runSessionCleanup(db, config)
 
-		ticker := time.NewTicker(interval)
+		ticker := time.NewTicker(config.Interval)
 		defer ticker.Stop()
 		for range ticker.C {
-			cleanupOldSessions(db, retentionDuration)
+			runSessionCleanup(db, config)
 		}
 	}()
 }

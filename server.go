@@ -31,6 +31,8 @@ type serverConfig struct {
 	aclCheckCmd              string
 	sessionRetentionDuration time.Duration
 	sessionCleanupInterval   time.Duration
+	sessionCleanupBatchSize  int
+	sessionCleanupBatchPause time.Duration
 }
 
 func parseServerConfig(c *cli.Command) (*serverConfig, error) {
@@ -46,6 +48,8 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 		aclCheckCmd:              c.String("acl-check-cmd"),
 		sessionRetentionDuration: c.Duration("session-retention-duration"),
 		sessionCleanupInterval:   c.Duration("session-cleanup-interval"),
+		sessionCleanupBatchSize:  c.Int("session-cleanup-batch-size"),
+		sessionCleanupBatchPause: c.Duration("session-cleanup-batch-pause"),
 	}
 	switch len(ret.aesKey) {
 	case 0, 16, 24, 32:
@@ -110,7 +114,12 @@ func server(c *serverConfig) (err error) {
 	}
 
 	// periodic cleanup of closed sessions older than the configured retention duration
-	bastion.StartSessionCleanupJob(db, c.sessionCleanupInterval, c.sessionRetentionDuration)
+	bastion.StartSessionCleanupJob(db, bastion.SessionCleanupConfig{
+		Interval:   c.sessionCleanupInterval,
+		Retention:  c.sessionRetentionDuration,
+		BatchSize:  c.sessionCleanupBatchSize,
+		BatchPause: c.sessionCleanupBatchPause,
+	})
 
 	// create TCP listening socket
 	ln, err := net.Listen("tcp", c.bindAddr)
