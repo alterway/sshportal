@@ -49,6 +49,8 @@ sshportal is an SSH server. What happens when you connect depends on the user na
 
 So `ssh -p 2222 web1@portal` opens a session on the host named `web1`, and `ssh -p 2222 alice@portal` opens the shell of the user `alice`.
 
+Only the keys of the users are accepted. Any other key is rejected at authentication, so the SSH client tries its next key, and sees `Permission denied` if none is known. An invitation is accepted with the first key offered that doesn't already belong to a user; an invalid or used invitation also gives `Permission denied`. The reason of each rejection is logged by the server (see [Authentication failures](#authentication-failures)).
+
 The main objects, all stored in the database:
 
 - Users are identified by their SSH public keys (user keys). A user can have several keys.
@@ -206,12 +208,15 @@ Demo:
 | `--bind-address`, `-b` | `SSHPORTAL_BIND` | `:2222` | Address and port the SSH server listens on. |
 | `--db-driver` | `SSHPORTAL_DB_DRIVER` | `sqlite3` | Database type: `sqlite3`, `mysql` (also for MariaDB) or `postgres`. |
 | `--db-conn` | `SSHPORTAL_DATABASE_URL` | `./sshportal.db?_fk=1` | Database connection string. With MySQL or MariaDB, add `parseTime=true`, for example `user:pass@tcp(host:3306)/sshportal?charset=utf8&parseTime=true&loc=Local`. |
-| `--aes-key` | `SSHPORTAL_AES_KEY` | none | Key used to encrypt the private keys stored in the database. 16, 24 or 32 characters. The keys saved while it is set are encrypted; those saved before stay in clear. Keep it safe: without it, the encrypted data can't be read. |
+| `--aes-key` | `SSHPORTAL_AES_KEY` | none | Key used to encrypt the private keys stored in the database. 16, 24 or 32 characters. The keys saved while it is set are encrypted; those saved before stay in clear. Keep it safe: without it, the encrypted data can't be read. A warning is logged at startup when it is not set. |
+| `--aes-key-file` | `SSHPORTAL_AES_KEY_FILE` | none | Reads the AES key from this file instead (trailing newline ignored), to keep it out of the environment and the process list. Exclusive with `--aes-key`. A warning is logged if the file is accessible by other users. |
 | `--logs-location` | `SSHPORTAL_LOGS_LOCATION` | `./log` | Directory of the session recordings. |
 | `--node-name` | `SSHPORTAL_NODE_NAME` | the host name | Name of this instance, recorded with its sessions. See [Several instances](#several-instances). |
 | `--idle-timeout` | none | `0` | Closes the connections inactive for this long, for example `30m`. `0` disables it. |
 | `--acl-check-cmd` | `SSHPORTAL_ACL_CHECK_CMD` | none | External command that makes the final access decision. See [Access rules](#access-rules-acls). |
 | `--disable-invite` | `SSHPORTAL_DISABLE_INVITE` | `false` | Disables the invitations on this instance: `user invite`, `user update --gen_invite` and the `invite:<token>` logins are refused, the users are created with `user create --key`. The pending invitations stay in the database, unusable on this instance. With a new database, set `SSHPORTAL_DEFAULT_ADMIN_KEY` (see [Default objects](#default-objects)). |
+| `--auth-max-failures` | `SSHPORTAL_AUTH_MAX_FAILURES` | `20` | Authentication failures after which an address is banned. `0` disables the ban. See [Authentication failures](#authentication-failures). |
+| `--auth-ban-duration` | `SSHPORTAL_AUTH_BAN_DURATION` | `15m` | How long an address is banned, and the period over which its failures are counted. |
 | `--session-retention-duration` | `SSHPORTAL_SESSION_RETENTION_DURATION` | `240h` (10 days) | How long the closed sessions are kept in the database. |
 | `--session-cleanup-interval` | `SSHPORTAL_SESSION_CLEANUP_INTERVAL` | `12h` | How often the old sessions are deleted from the database. `0` disables the cleanup. |
 | `--session-cleanup-batch-size` | `SSHPORTAL_SESSION_CLEANUP_BATCH_SIZE` | `5000` | Sessions deleted per transaction. `0` deletes them all in one transaction. |
@@ -247,6 +252,26 @@ With `--acl-check-cmd`, sshportal runs this command after its own decision, and 
 It must print `allow` or `deny`. If it fails, takes more than 2 seconds or prints anything else, the decision of sshportal is kept.
 
 ---
+
+## Authentication failures
+
+Each rejected authentication is logged, in a format usable by fail2ban:
+
+```text
+Auth failed: sshUser="alice" remote="192.0.2.10" reason="unknown key"
+Auth failed: sshUser="invite:abc" remote="192.0.2.10" reason="invalid invitation token"
+Auth ban: remote="192.0.2.10" failures=20 duration=15m0s
+```
+
+The failures are unknown keys, invalid or disabled invitations, invitations with a key already associated with a user, and passwords (only the `healthcheck` user logs in with a password). After `--auth-max-failures` failures within `--auth-ban-duration`, the address is banned for `--auth-ban-duration`: its connections are closed at once. A successful login resets the count of its address, so that the keys an SSH agent offers before the right one don't ban their user. The counts are kept in memory, per instance.
+
+Behind a load balancer or a NAT that doesn't keep the client address, all the clients share one address, and a few failures would ban them all: disable the ban (`--auth-max-failures 0`) there and rely on the load balancer.
+
+The invitation tokens are stored hashed (SHA-256) in the database: they are only shown when they are created (`user invite`, `user update --gen_invite`, and the first admin's in the logs). `user ls` only tells whether a user has a pending invitation. The tokens in clear of an older database or backup are hashed by the upgrade or the restore.
+
+## File permissions
+
+At startup, sshportal restricts its umask (`027`): the files it creates, the SQLite database and the session recordings, are not readable by the other users of the system. It logs a warning when the session recordings directory, the SQLite database or the AES key file are accessible by every user (the AES key file: by anyone but its owner).
 
 ## Session recording and retention
 
@@ -311,9 +336,9 @@ Host patterns are not implemented yet: `acl create` and `acl update` refuse the 
 
 | Command | Description |
 |---|---|
-| `user create [--name NAME] [--group USERGROUP...] [--key KEY...] [--comment TEXT] <email>` | Creates a user without invitation. `--key` (repeatable) gives a public key in the authorized_keys format; a key already used by a user is refused. Without key, add one later with `userkey create`. The name defaults to the part of the email before `@`. |
-| `user invite [--name NAME] [--group USERGROUP...] [--comment TEXT] <email>` | Creates a user and prints its invitation (`invite:<token>`). The user connects once with it to link a public key. Refused with `--disable-invite`. |
-| `user update [options] USER...` | Changes users. Options: `--name`, `--email`, `--assign-role` and `--unassign-role` (`admin`, `listhosts`), `--assign-group` and `--unassign-group`, `--gen_invite` (new invitation token, refused with `--disable-invite`), `--remove_invite`. Removing the admin role of the last admin is refused. |
+| `user create [--name NAME] [--group USERGROUP...] [--key KEY...] [--comment TEXT] <email>` | Creates a user without invitation. `--key` (repeatable) gives a public key in the authorized_keys format; a key already used by a user is refused. Without key, add one later with `userkey create`. The name defaults to the part of the email before `@`. An unknown `--group` is refused. |
+| `user invite [--name NAME] [--group USERGROUP...] [--comment TEXT] <email>` | Creates a user and prints its invitation (`invite:<token>`). The user connects once with it to link a public key: the first key offered that doesn't belong to a user yet, linked once the connection is authenticated. An unknown `--group` is refused. Refused with `--disable-invite`. |
+| `user update [options] USER...` | Changes users. Options: `--name`, `--email`, `--assign-role` and `--unassign-role` (`admin`, `listhosts`), `--assign-group` and `--unassign-group`, `--gen_invite` (new invitation token, printed once, refused with `--disable-invite`), `--remove_invite`. Removing the admin role of the last admin is refused. |
 | `user ls`, `user inspect`, `user rm` | Lists, shows or removes users. Removing the last admin is refused. |
 
 Outside the interactive shell, the remote command is split again by sshportal: quote the key twice, for example `ssh -p 2222 admin@portal user create --key "'$(cat bob.pub)'" bob@example.com`.
@@ -466,6 +491,7 @@ ssh web1@portal
 - A single static binary, with no runtime dependency.
 - Data stored in SQLite, MariaDB, MySQL or PostgreSQL.
 - Several instances can share one database.
+- Unknown keys rejected at authentication, ban of the addresses with too many failures, invitation tokens stored hashed.
 - Connection to the hosts with a key, directly or through another host (hop).
 - Users, user keys (several per user), hosts, keys, groups, ACLs with validity dates, roles.
 - Users created with their public key, or invited to link it themselves (invitations can be disabled).

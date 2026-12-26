@@ -113,3 +113,139 @@ func TestFirstAdminInviteDisabled(t *testing.T) {
 		t.Errorf("invalid admin key accepted")
 	}
 }
+
+func TestHashInviteToken(t *testing.T) {
+	hashed := hashInviteToken("abcdefghij")
+	if !strings.HasPrefix(hashed, inviteTokenHashPrefix) || len(hashed) != len(inviteTokenHashPrefix)+64 {
+		t.Errorf("hashed token %q", hashed)
+	}
+	// a stored hash given as a token must not match itself
+	if hashInviteToken(hashed) == hashed || hashInviteToken("") != "" {
+		t.Errorf("hashed token passed through, or empty token changed")
+	}
+	if storedInviteToken(hashed) != hashed || storedInviteToken("abcdefghij") != hashed || storedInviteToken("") != "" {
+		t.Errorf("storedInviteToken")
+	}
+	token, stored, err := newInviteToken()
+	if err != nil || len(token) != 16 || stored != hashInviteToken(token) {
+		t.Errorf("newInviteToken: %q %q %v", token, stored, err)
+	}
+}
+
+// Migration 38 hashes the invitation tokens stored in clear, removed users
+// included.
+func TestMigrationHashInviteTokens(t *testing.T) {
+	db, tmpDir, err := SetupBase("")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	already := hashInviteToken("alreadyhashed")
+	users := []dbmodels.User{
+		{Name: "clear", Email: "clear@example.org", InviteToken: "cleartoken1"},
+		{Name: "removed", Email: "removed@example.org", InviteToken: "cleartoken2"},
+		{Name: "hashed", Email: "hashed@example.org", InviteToken: already},
+		{Name: "none", Email: "none@example.org"},
+	}
+	for i := range users {
+		if err := db.Create(&users[i]).Error; err != nil {
+			t.Fatalf("%v", err)
+		}
+	}
+	if err := db.Delete(&users[1]).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if err := db.Exec("DELETE FROM migrations WHERE id = ?", "38").Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if err := DBInit(db, "", "test", false); err != nil {
+		t.Fatalf("%v", err)
+	}
+	want := map[string]string{
+		"clear":   hashInviteToken("cleartoken1"),
+		"removed": hashInviteToken("cleartoken2"),
+		"hashed":  already,
+		"none":    "",
+	}
+	var after []dbmodels.User
+	if err := db.Unscoped().Where("name IN ?", []string{"clear", "removed", "hashed", "none"}).Find(&after).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if len(after) != 4 {
+		t.Fatalf("%d users", len(after))
+	}
+	for _, user := range after {
+		if user.InviteToken != want[user.Name] {
+			t.Errorf("user %q: token %q", user.Name, user.InviteToken)
+		}
+	}
+}
+
+func TestCheckUserGroupsFound(t *testing.T) {
+	groups := []*dbmodels.UserGroup{{Name: "devs"}}
+	groups[0].ID = 7
+	if err := checkUserGroupsFound([]string{"devs", "7"}, groups); err != nil {
+		t.Errorf("%v", err)
+	}
+	if err := checkUserGroupsFound([]string{"devs", "dev"}, groups); err == nil || !strings.Contains(err.Error(), "dev") {
+		t.Errorf("missing group not reported: %v", err)
+	}
+}
+
+// The invitation is consumed and the key linked only once the client is
+// authenticated, and only once.
+func TestLinkInvite(t *testing.T) {
+	db, tmpDir, err := SetupBase("")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	token, hashed, err := newInviteToken()
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	user := dbmodels.User{Name: "carol", Email: "carol@example.org", InviteToken: hashed}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	newKey := func() ssh.PublicKey {
+		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(testAuthorizedKey(t, "k")))
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		return key
+	}
+
+	// the stored hash is not a valid token
+	if _, err := checkInvite(&authContext{db: db, inputUsername: "invite:" + hashed}); err == nil {
+		t.Errorf("stored hash accepted as a token")
+	}
+	invited, err := checkInvite(&authContext{db: db, inputUsername: "invite:" + token})
+	if err != nil || invited.ID != user.ID {
+		t.Fatalf("checkInvite: %v", err)
+	}
+	if _, err := checkInvite(&authContext{db: db, inputUsername: "invite:" + token, inviteDisabled: true}); err == nil {
+		t.Errorf("invitation accepted while disabled")
+	}
+
+	first := &authContext{db: db, inputUsername: "invite:" + token, user: invited, inviteKey: newKey()}
+	second := &authContext{db: db, inputUsername: "invite:" + token, user: invited, inviteKey: newKey()}
+	if err := linkInvite(first); err != nil {
+		t.Fatalf("linkInvite: %v", err)
+	}
+	if err := linkInvite(first); err != nil {
+		t.Errorf("second session of the same connection: %v", err)
+	}
+	if err := linkInvite(second); err == nil {
+		t.Errorf("invitation used twice")
+	}
+	var after dbmodels.User
+	if err := db.Preload("Keys").First(&after, user.ID).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if after.InviteToken != "" || len(after.Keys) != 1 {
+		t.Errorf("after the invitation: token %q, %d keys", after.InviteToken, len(after.Keys))
+	}
+}

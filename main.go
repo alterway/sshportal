@@ -76,6 +76,11 @@ func main() {
 					Usage:   "Encrypt sensitive data in database (length: 16, 24 or 32)",
 				},
 				&cli.StringFlag{
+					Name:    "aes-key-file",
+					Sources: cli.EnvVars("SSHPORTAL_AES_KEY_FILE"),
+					Usage:   "Read the --aes-key from this file (trailing newline ignored), to keep it out of the environment and the command line",
+				},
+				&cli.StringFlag{
 					Name:    "logs-location",
 					Sources: cli.EnvVars("SSHPORTAL_LOGS_LOCATION"),
 					Value:   "./log",
@@ -95,6 +100,18 @@ func main() {
 					Name:    "disable-invite",
 					Sources: cli.EnvVars("SSHPORTAL_DISABLE_INVITE"),
 					Usage:   "Disable the invitations on this instance: 'user invite', 'user update --gen_invite' and the 'invite:<token>' logins are refused; create the users with 'user create --key'",
+				},
+				&cli.IntFlag{
+					Name:    "auth-max-failures",
+					Sources: cli.EnvVars("SSHPORTAL_AUTH_MAX_FAILURES"),
+					Value:   20,
+					Usage:   "Authentication failures (unknown keys, invalid invitations, passwords) after which an address is banned for --auth-ban-duration; a successful login resets the count. 0 disables the ban",
+				},
+				&cli.DurationFlag{
+					Name:    "auth-ban-duration",
+					Sources: cli.EnvVars("SSHPORTAL_AUTH_BAN_DURATION"),
+					Value:   15 * time.Minute,
+					Usage:   "How long an address is banned, and the period over which its failures are counted",
 				},
 				&cli.DurationFlag{
 					Name:    "session-retention-duration",

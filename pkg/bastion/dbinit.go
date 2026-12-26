@@ -150,6 +150,12 @@ func DBInit(db *gorm.DB, aesKey, node string, inviteDisabled bool) error {
 			Migrate:  removeHostPasswords,
 			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
 		},
+		{
+			// the invitation tokens are stored hashed (see hashInviteToken)
+			ID:       "38",
+			Migrate:  hashInviteTokens,
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
 	}
 	LastMigrationID = migrations[len(migrations)-1].ID
 	m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
@@ -359,7 +365,7 @@ func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup, inviteDis
 	}
 
 	var adminKeys []*dbmodels.UserKey
-	inviteToken := ""
+	inviteToken := "" // stored hashed: only shown in the log below
 	if line := os.Getenv("SSHPORTAL_DEFAULT_ADMIN_KEY"); line != "" {
 		key, err := newUserKey(line)
 		if err != nil {
@@ -399,7 +405,7 @@ func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup, inviteDis
 		Email:       fmt.Sprintf("%s@localhost", username),
 		Comment:     CommentDefault,
 		Roles:       []*dbmodels.UserRole{&adminRole},
-		InviteToken: inviteToken,
+		InviteToken: hashInviteToken(inviteToken),
 		Keys:        adminKeys,
 		Groups:      []*dbmodels.UserGroup{&defaultUserGroup},
 	}
@@ -410,7 +416,7 @@ func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup, inviteDis
 		log.Printf("info: '%s' user created, with the key of SSHPORTAL_DEFAULT_ADMIN_KEY", admin.Name)
 		return nil
 	}
-	log.Printf("info: '%s' user created. Run 'ssh localhost -p 2222 -l invite:%s' to associate your public key with this account", admin.Name, admin.InviteToken)
+	log.Printf("info: '%s' user created. Run 'ssh localhost -p 2222 -l invite:%s' to associate your public key with this account", admin.Name, inviteToken)
 	return nil
 }
 

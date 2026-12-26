@@ -607,6 +607,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 						for _, user := range config.Users {
 							user := user
+							// the tokens of the backups made before migration
+							// 38 are in clear
+							user.InviteToken = storedInviteToken(user.InviteToken)
 							if err := tx.FirstOrCreate(&user).Error; err != nil {
 								tx.Rollback()
 								return err
@@ -1895,6 +1898,11 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if err := dbmodels.UserGroupsByIdentifiers(db, inputGroups).Find(&user.Groups).Error; err != nil {
 							return err
 						}
+						if len(cmd.StringSlice("group")) > 0 {
+							if err := checkUserGroupsFound(inputGroups, user.Groups); err != nil {
+								return err
+							}
+						}
 
 						// the user and its keys in a single statement (gorm
 						// creates the associations in a transaction)
@@ -1940,7 +1948,8 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							name = cmd.String("name")
 						}
 
-						r, err := randStringBytes(16)
+						// the token is stored hashed: only shown here
+						token, hashedToken, err := newInviteToken()
 						if err != nil {
 							return err
 						}
@@ -1948,7 +1957,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							Name:        name,
 							Email:       email,
 							Comment:     cmd.String(FlagCommentName),
-							InviteToken: r,
+							InviteToken: hashedToken,
 						}
 
 						if _, err := govalidator.ValidateStruct(user); err != nil {
@@ -1963,12 +1972,17 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if err := dbmodels.UserGroupsByIdentifiers(db, inputGroups).Find(&user.Groups).Error; err != nil {
 							return err
 						}
+						if len(cmd.StringSlice("group")) > 0 {
+							if err := checkUserGroupsFound(inputGroups, user.Groups); err != nil {
+								return err
+							}
+						}
 
 						// save the user in database
 						if err := db.Create(&user).Error; err != nil {
 							return err
 						}
-						fmt.Fprintf(s, "User %d created.\nTo associate this account with a key, use the following SSH user: 'invite:%s'.\n", user.ID, user.InviteToken)
+						fmt.Fprintf(s, "User %d created.\nTo associate this account with a key, use the following SSH user: 'invite:%s'.\n", user.ID, token)
 						return nil
 					},
 				}, {
@@ -2035,7 +2049,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							"Updated",
 							"Created",
 							"Comment",
-							"Invite Token",
+							"Invited",
 						)
 						table.Caption(tw.Caption{
 							Text:  fmt.Sprintf("Total: %s users", FormatCount(len(users), total)),
@@ -2061,7 +2075,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								utils.Time(user.UpdatedAt),
 								utils.Time(user.CreatedAt),
 								user.Comment,
-								user.InviteToken,
+								invitedLabel(user.InviteToken),
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
@@ -2142,6 +2156,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return fmt.Errorf("cannot set --email when editing multiple users at once")
 						}
 
+						var newInvites []string
 						tx := db.Begin()
 						for _, user := range users {
 							model := tx.Model(&user)
@@ -2165,14 +2180,17 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 
 							// generate an new invite token
 							if cmd.Bool("gen_invite") {
-								inviteToken, err := randStringBytes(16)
+								token, hashedToken, err := newInviteToken()
 								if err != nil {
-									return err
-								}
-								if err := model.Update("invite_token", inviteToken).Error; err != nil {
 									tx.Rollback()
 									return err
 								}
+								if err := model.Update("invite_token", hashedToken).Error; err != nil {
+									tx.Rollback()
+									return err
+								}
+								// stored hashed: only shown here
+								newInvites = append(newInvites, fmt.Sprintf("User %q: use the following SSH user: 'invite:%s'.", user.Name, token))
 							}
 
 							// associations
@@ -2223,7 +2241,13 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								}
 							}
 						}
-						return tx.Commit().Error
+						if err := tx.Commit().Error; err != nil {
+							return err
+						}
+						for _, line := range newInvites {
+							fmt.Fprintln(s, line)
+						}
+						return nil
 					},
 				},
 			},

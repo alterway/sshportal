@@ -30,6 +30,8 @@ type serverConfig struct {
 	idleTimeout              time.Duration
 	aclCheckCmd              string
 	inviteDisabled           bool
+	authMaxFailures          int
+	authBanDuration          time.Duration
 	sessionRetentionDuration time.Duration
 	sessionCleanupInterval   time.Duration
 	sessionCleanupBatchSize  int
@@ -47,10 +49,22 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 		idleTimeout:              c.Duration("idle-timeout"),
 		aclCheckCmd:              c.String("acl-check-cmd"),
 		inviteDisabled:           c.Bool("disable-invite"),
+		authMaxFailures:          c.Int("auth-max-failures"),
+		authBanDuration:          c.Duration("auth-ban-duration"),
 		sessionRetentionDuration: c.Duration("session-retention-duration"),
 		sessionCleanupInterval:   c.Duration("session-cleanup-interval"),
 		sessionCleanupBatchSize:  c.Int("session-cleanup-batch-size"),
 		sessionCleanupBatchPause: c.Duration("session-cleanup-batch-pause"),
+	}
+	if file := c.String("aes-key-file"); file != "" {
+		if ret.aesKey != "" {
+			return nil, fmt.Errorf("--aes-key and --aes-key-file are mutually exclusive")
+		}
+		key, err := readAESKeyFile(file)
+		if err != nil {
+			return nil, err
+		}
+		ret.aesKey = key
 	}
 	switch len(ret.aesKey) {
 	case 0, 16, 24, 32:
@@ -98,6 +112,17 @@ func dbConnect(c *serverConfig, config gorm.Option) (*gorm.DB, error) {
 }
 
 func server(c *serverConfig) (err error) {
+	// the files created (database, session recordings) are not readable by
+	// the other users
+	restrictUmask()
+	if c.aesKey == "" {
+		log.Printf("warning: no --aes-key: the private keys are stored in clear in the database")
+	}
+	warnOpenPermissions(c.logsLocation, "session recordings directory")
+	if c.dbDriver == "sqlite3" {
+		defer warnOpenPermissions(sqlitePath(c.dbURL), "SQLite database")
+	}
+
 	// configure db logging
 
 	db, _ := dbConnect(c, &gorm.Config{
@@ -176,10 +201,22 @@ func server(c *serverConfig) (err error) {
 		srv.MaxTimeout = math.MaxInt64
 	}
 
+	authConfig := bastion.AuthConfig{
+		LogsLocation:   c.logsLocation,
+		ACLCheckCmd:    c.aclCheckCmd,
+		AESKey:         c.aesKey,
+		DBDriver:       c.dbDriver,
+		DBURL:          c.dbURL,
+		BindAddr:       c.bindAddr,
+		NodeName:       c.nodeName,
+		InviteDisabled: c.inviteDisabled,
+		Limiter:        bastion.NewAuthLimiter(c.authMaxFailures, c.authBanDuration),
+	}
 	for _, opt := range []gliderssh.Option{
 		// custom PublicKeyAuth handler
-		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.inviteDisabled)),
-		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.inviteDisabled)),
+		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, authConfig)),
+		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, authConfig)),
+		gliderssh.WrapConn(bastion.RefuseBannedConns(authConfig.Limiter)),
 		// retrieve sshportal SSH private key from database
 		bastion.PrivateKeyFromDB(db, c.aesKey),
 	} {

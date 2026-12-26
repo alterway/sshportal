@@ -87,7 +87,7 @@ type User struct {
 	Keys        []*UserKey   `gorm:"ForeignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 	Groups      []*UserGroup `gorm:"many2many:user_user_groups;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 	Comment     string       `valid:"optional"`
-	InviteToken string       `valid:"optional,length(10|60)"`
+	InviteToken string       `valid:"optional,length(10|80)"` // stored hashed (sha256:<hex>) since migration 38
 }
 
 type UserGroup struct {
