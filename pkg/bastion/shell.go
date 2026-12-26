@@ -40,6 +40,8 @@ var startTime = time.Now()
 
 const (
 	naMessage = "n/a"
+	// name of the `create` subcommand of each resource
+	cmdCreateName = "create"
 )
 
 const (
@@ -103,7 +105,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages ACLs",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new ACL",
 					Flags: []cli.Flag{
 						&cli.StringSliceFlag{Name: "hostgroup", Aliases: []string{"hg"}, Usage: "Assigns `HOSTGROUPS` to the acl"},
@@ -805,7 +807,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages hosts",
 			Commands: []*cli.Command{
 				{
-					Name:      "create",
+					Name:      cmdCreateName,
 					ArgsUsage: "[ssh://]<user>@<host>[:<port>]",
 					Usage:     "Creates a new host",
 					Flags: []cli.Flag{
@@ -1200,7 +1202,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages host groups",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new host group",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the host group"},
@@ -1418,6 +1420,11 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 				fmt.Fprintf(s, "DB Driver: %s\n", actx.dbDriver)
 				fmt.Fprintf(s, "DB Conn: %s\n", actx.dbURL)
 				fmt.Fprintf(s, "Bind Address: %s\n", actx.bindAddr)
+				if actx.inviteDisabled {
+					fmt.Fprintf(s, "Invitations: disabled\n")
+				} else {
+					fmt.Fprintf(s, "Invitations: enabled\n")
+				}
 				fmt.Fprintf(s, "System Time: %v\n", time.Now().Format(time.RFC3339Nano))
 				fmt.Fprintf(s, "OS Type: %s\n", runtime.GOOS)
 				fmt.Fprintf(s, "OS Architecture: %s\n", runtime.GOARCH)
@@ -1438,7 +1445,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages keys",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new key",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the key"},
@@ -1824,6 +1831,84 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						return enc.Encode(users)
 					},
 				}, {
+					Name:      cmdCreateName,
+					ArgsUsage: "<email>",
+					Usage:     "Creates a new user, without invitation",
+					Flags: []cli.Flag{
+						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the user (default: the part of the email before @)"},
+						&cli.StringFlag{Name: FlagCommentName, Usage: FlagCommentUsage},
+						&cli.StringSliceFlag{Name: "group", Aliases: []string{"g"}, Usage: "Names or IDs of `USERGROUPS` (default: \"default\")"},
+						&cli.StringSliceFlag{Name: "key", Aliases: []string{"k"}, Usage: "Public `KEY` of the user, in the authorized_keys format (repeatable); without key, add one later with 'userkey create'"},
+					},
+					Action: func(c context.Context, cmd *cli.Command) error {
+						if cmd.NArg() != 1 {
+							return cli.ShowSubcommandHelp(cmd)
+						}
+
+						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
+							return err
+						}
+
+						email := cmd.Args().First()
+						if !utils.ValidateEmail(email) {
+							return fmt.Errorf("invalid email")
+						}
+						name := strings.Split(email, "@")[0]
+						if cmd.String("name") != "" {
+							name = cmd.String("name")
+						}
+						user := dbmodels.User{
+							Name:    name,
+							Email:   email,
+							Comment: cmd.String(FlagCommentName),
+						}
+						if _, err := govalidator.ValidateStruct(user); err != nil {
+							return err
+						}
+						if err := checkNameAvailable(db, &dbmodels.User{}, "user", name); err != nil {
+							return err
+						}
+
+						seen := map[string]bool{}
+						for _, line := range cmd.StringSlice("key") {
+							key, err := newUserKey(line)
+							if err != nil {
+								return err
+							}
+							if seen[key.AuthorizedKey] {
+								continue
+							}
+							seen[key.AuthorizedKey] = true
+							if err := checkUserKeyUnused(db, key); err != nil {
+								return err
+							}
+							if _, err := govalidator.ValidateStruct(key); err != nil {
+								return err
+							}
+							user.Keys = append(user.Keys, &key)
+						}
+
+						inputGroups := cmd.StringSlice("group")
+						if len(inputGroups) == 0 {
+							inputGroups = []string{"default"}
+						}
+						if err := dbmodels.UserGroupsByIdentifiers(db, inputGroups).Find(&user.Groups).Error; err != nil {
+							return err
+						}
+
+						// the user and its keys in a single statement (gorm
+						// creates the associations in a transaction)
+						if err := db.Create(&user).Error; err != nil {
+							return err
+						}
+						if len(user.Keys) == 0 {
+							fmt.Fprintf(s, "User %d created, without key: add one with 'userkey create %s'.\n", user.ID, user.Email)
+						} else {
+							fmt.Fprintf(s, "User %d created, with %d key(s).\n", user.ID, len(user.Keys))
+						}
+						return nil
+					},
+				}, {
 					Name:      "invite",
 					ArgsUsage: "<email>",
 					Usage:     "Invites a new user",
@@ -1839,6 +1924,10 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 
 						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
 							return err
+						}
+
+						if actx.inviteDisabled {
+							return errInviteDisabled
 						}
 
 						email := cmd.Args().First()
@@ -2028,6 +2117,10 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return err
 						}
 
+						if cmd.Bool("gen_invite") && actx.inviteDisabled {
+							return errInviteDisabled
+						}
+
 						var users []dbmodels.User
 						if err := dbmodels.UsersByIdentifiers(db, cmd.Args().Slice()).Find(&users).Error; err != nil {
 							return err
@@ -2139,7 +2232,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages user groups",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new user group",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the user group"},
@@ -2338,7 +2431,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages userkeys",
 			Commands: []*cli.Command{
 				{
-					Name:      "create",
+					Name:      cmdCreateName,
 					ArgsUsage: "<user ID or email>",
 					Usage:     "Creates a new userkey for an existing user",
 					Flags: []cli.Flag{

@@ -29,6 +29,7 @@ type serverConfig struct {
 	nodeName                 string
 	idleTimeout              time.Duration
 	aclCheckCmd              string
+	inviteDisabled           bool
 	sessionRetentionDuration time.Duration
 	sessionCleanupInterval   time.Duration
 	sessionCleanupBatchSize  int
@@ -45,6 +46,7 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 		logsLocation:             c.String("logs-location"),
 		idleTimeout:              c.Duration("idle-timeout"),
 		aclCheckCmd:              c.String("acl-check-cmd"),
+		inviteDisabled:           c.Bool("disable-invite"),
 		sessionRetentionDuration: c.Duration("session-retention-duration"),
 		sessionCleanupInterval:   c.Duration("session-cleanup-interval"),
 		sessionCleanupBatchSize:  c.Int("session-cleanup-batch-size"),
@@ -115,7 +117,7 @@ func server(c *serverConfig) (err error) {
 		return err
 	}
 
-	if err = bastion.DBInit(db, c.aesKey, c.nodeName); err != nil {
+	if err = bastion.DBInit(db, c.aesKey, c.nodeName, c.inviteDisabled); err != nil {
 		return err
 	}
 
@@ -176,8 +178,8 @@ func server(c *serverConfig) (err error) {
 
 	for _, opt := range []gliderssh.Option{
 		// custom PublicKeyAuth handler
-		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName)),
-		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName)),
+		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.inviteDisabled)),
+		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.inviteDisabled)),
 		// retrieve sshportal SSH private key from database
 		bastion.PrivateKeyFromDB(db, c.aesKey),
 	} {

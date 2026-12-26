@@ -65,8 +65,10 @@ func checkUpgradePath(db *gorm.DB) error {
 }
 
 // DBInit migrates the database and closes the sessions left active by a
-// previous run of node (see closeNodeActiveSessions).
-func DBInit(db *gorm.DB, aesKey, node string) error {
+// previous run of node (see closeNodeActiveSessions). inviteDisabled tells
+// whether the invitations are disabled on this instance (--disable-invite), for
+// the creation of the first admin.
+func DBInit(db *gorm.DB, aesKey, node string, inviteDisabled bool) error {
 	log.SetOutput(io.Discard)
 	log.SetOutput(os.Stderr)
 
@@ -191,7 +193,7 @@ func DBInit(db *gorm.DB, aesKey, node string) error {
 		return err
 	}
 	if users == 0 {
-		if err := createDefaultObjects(db, aesKey); err != nil {
+		if err := createDefaultObjects(db, aesKey, inviteDisabled); err != nil {
 			return err
 		}
 	}
@@ -265,7 +267,7 @@ func ensureRoles(db *gorm.DB, names ...string) error {
 // createDefaultObjects creates the objects of a new database: the `default`
 // key, user group and host group, an ACL allowing the latter to reach the
 // former, and the first admin.
-func createDefaultObjects(db *gorm.DB, aesKey string) error {
+func createDefaultObjects(db *gorm.DB, aesKey string, inviteDisabled bool) error {
 	if _, err := ensureSSHKey(db, UserDefault, aesKey); err != nil {
 		return err
 	}
@@ -284,7 +286,7 @@ func createDefaultObjects(db *gorm.DB, aesKey string) error {
 		return err
 	}
 
-	return ensureAdminUser(db, defaultUserGroup)
+	return ensureAdminUser(db, defaultUserGroup, inviteDisabled)
 }
 
 // ensureSSHKey creates the key if there is none with this name, telling
@@ -343,7 +345,11 @@ func ensureDefaultACL(db *gorm.DB, userGroup dbmodels.UserGroup, hostGroup dbmod
 }
 
 // ensureAdminUser creates the first admin account if the users table is empty.
-func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup) error {
+// With SSHPORTAL_DEFAULT_ADMIN_KEY (a public key in the authorized_keys
+// format), the admin gets this key and no invitation; otherwise it gets an
+// invitation token (SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN, or a random one),
+// which needs the invitations enabled.
+func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup, inviteDisabled bool) error {
 	var count int64
 	if err := db.Table("users").Count(&count).Error; err != nil {
 		return err
@@ -352,12 +358,26 @@ func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup) error {
 		return nil
 	}
 
-	inviteToken, err := randStringBytes(16)
-	if err != nil {
-		return err
-	}
-	if t := os.Getenv("SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN"); t != "" {
-		inviteToken = t
+	var adminKeys []*dbmodels.UserKey
+	inviteToken := ""
+	if line := os.Getenv("SSHPORTAL_DEFAULT_ADMIN_KEY"); line != "" {
+		key, err := newUserKey(line)
+		if err != nil {
+			return fmt.Errorf("SSHPORTAL_DEFAULT_ADMIN_KEY: %v", err)
+		}
+		key.Comment = CommentDefault
+		adminKeys = append(adminKeys, &key)
+	} else {
+		if inviteDisabled {
+			return fmt.Errorf("the invitations are disabled (--disable-invite): set SSHPORTAL_DEFAULT_ADMIN_KEY to the public key of the first admin")
+		}
+		var err error
+		if inviteToken, err = randStringBytes(16); err != nil {
+			return err
+		}
+		if t := os.Getenv("SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN"); t != "" {
+			inviteToken = t
+		}
 	}
 
 	var adminRole dbmodels.UserRole
@@ -380,10 +400,15 @@ func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup) error {
 		Comment:     CommentDefault,
 		Roles:       []*dbmodels.UserRole{&adminRole},
 		InviteToken: inviteToken,
+		Keys:        adminKeys,
 		Groups:      []*dbmodels.UserGroup{&defaultUserGroup},
 	}
 	if err := db.Create(&admin).Error; err != nil {
 		return err
+	}
+	if inviteToken == "" {
+		log.Printf("info: '%s' user created, with the key of SSHPORTAL_DEFAULT_ADMIN_KEY", admin.Name)
+		return nil
 	}
 	log.Printf("info: '%s' user created. Run 'ssh localhost -p 2222 -l invite:%s' to associate your public key with this account", admin.Name, admin.InviteToken)
 	return nil

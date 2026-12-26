@@ -44,7 +44,7 @@ sshportal is an SSH server. What happens when you connect depends on the user na
 |---|---|
 | Your own user name or email | You get the administration shell (see [Shell commands](#shell-commands)). |
 | The name of a host | sshportal checks the access rules, then connects you to that host. |
-| `invite:<token>` | Your public key is linked to the account that received this invitation. |
+| `invite:<token>` | Your public key is linked to the account that received this invitation (refused when the invitations are disabled, see `--disable-invite`). |
 | `healthcheck` | sshportal replies `OK` and closes the connection, without authentication. |
 
 So `ssh -p 2222 web1@portal` opens a session on the host named `web1`, and `ssh -p 2222 alice@portal` opens the shell of the user `alice`.
@@ -64,9 +64,9 @@ When the database is new (it has no user yet), sshportal creates:
 
 - the `default` key, user group and host group;
 - an ACL allowing the `default` user group to reach the `default` host group;
-- the first user. It is named after the system user running the server (`root` if it can't be found, `sshportal` with the packages), it has the `admin` role, and its invitation token is printed in the logs. To choose this token, for an automated installation for example, set the `SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN` environment variable before the first start. Keep it secret: it gives the admin account to whoever uses it first.
+- the first user. It is named after the system user running the server (`root` if it can't be found, `sshportal` with the packages), it has the `admin` role, and its invitation token is printed in the logs. To choose this token, for an automated installation for example, set the `SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN` environment variable before the first start. Keep it secret: it gives the admin account to whoever uses it first. To give it a public key instead, without invitation, set `SSHPORTAL_DEFAULT_ADMIN_KEY` to this key (`ssh-ed25519 AAAA... comment`); this is required when the invitations are disabled (`--disable-invite`), otherwise the first start fails.
 
-These objects are not created again afterwards: you can remove or rename them. Without the `default` key, `host create` needs `--key`. Without the `default` groups, `host create` and `user invite` without `--group` create the host or the user in no group, so without any access.
+These objects are not created again afterwards: you can remove or rename them. Without the `default` key, `host create` needs `--key`. Without the `default` groups, `host create`, `user create` and `user invite` without `--group` create the host or the user in no group, so without any access.
 
 The `host` key is the exception: sshportal can't start without it. If it is missing, a new one is generated at startup, with a warning in the logs, and the SSH clients see a changed host key. Don't remove it.
 
@@ -177,7 +177,14 @@ go build -o sshportal .
    bart@foo>
    ```
 
-7. Invite other users. This creates an account in sshportal only, not on the hosts:
+7. Add other users. This creates an account in sshportal only, not on the hosts. Either with their public key:
+
+   ```console
+   config> user create --key "ssh-ed25519 AAAAC3Nza... bob@laptop" bob@example.com
+   User 2 created, with 1 key(s).
+   ```
+
+   or with an invitation, the user then links their own key:
 
    ```console
    config> user invite bob@example.com
@@ -204,6 +211,7 @@ Demo:
 | `--node-name` | `SSHPORTAL_NODE_NAME` | the host name | Name of this instance, recorded with its sessions. See [Several instances](#several-instances). |
 | `--idle-timeout` | none | `0` | Closes the connections inactive for this long, for example `30m`. `0` disables it. |
 | `--acl-check-cmd` | `SSHPORTAL_ACL_CHECK_CMD` | none | External command that makes the final access decision. See [Access rules](#access-rules-acls). |
+| `--disable-invite` | `SSHPORTAL_DISABLE_INVITE` | `false` | Disables the invitations on this instance: `user invite`, `user update --gen_invite` and the `invite:<token>` logins are refused, the users are created with `user create --key`. The pending invitations stay in the database, unusable on this instance. With a new database, set `SSHPORTAL_DEFAULT_ADMIN_KEY` (see [Default objects](#default-objects)). |
 | `--session-retention-duration` | `SSHPORTAL_SESSION_RETENTION_DURATION` | `240h` (10 days) | How long the closed sessions are kept in the database. |
 | `--session-cleanup-interval` | `SSHPORTAL_SESSION_CLEANUP_INTERVAL` | `12h` | How often the old sessions are deleted from the database. `0` disables the cleanup. |
 | `--session-cleanup-batch-size` | `SSHPORTAL_SESSION_CLEANUP_BATCH_SIZE` | `5000` | Sessions deleted per transaction. `0` deletes them all in one transaction. |
@@ -211,7 +219,7 @@ Demo:
 
 Durations are written like `90s`, `30m` or `240h`.
 
-The `SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN` environment variable sets the invitation token of the first user, when the database is new (see [Default objects](#default-objects)).
+The `SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN` and `SSHPORTAL_DEFAULT_ADMIN_KEY` environment variables set the invitation token or the public key of the first user, when the database is new (see [Default objects](#default-objects)).
 
 The program has two other commands: `sshportal healthcheck` (see [Healthcheck](#healthcheck)) and `sshportal --version`.
 
@@ -303,9 +311,12 @@ Host patterns are not implemented yet: `acl create` and `acl update` refuse the 
 
 | Command | Description |
 |---|---|
-| `user invite [--name NAME] [--group USERGROUP...] [--comment TEXT] <email>` | Creates a user and prints its invitation (`invite:<token>`). The user connects once with it to link a public key. |
-| `user update [options] USER...` | Changes users. Options: `--name`, `--email`, `--assign-role` and `--unassign-role` (`admin`, `listhosts`), `--assign-group` and `--unassign-group`, `--gen_invite` (new invitation token), `--remove_invite`. Removing the admin role of the last admin is refused. |
+| `user create [--name NAME] [--group USERGROUP...] [--key KEY...] [--comment TEXT] <email>` | Creates a user without invitation. `--key` (repeatable) gives a public key in the authorized_keys format; a key already used by a user is refused. Without key, add one later with `userkey create`. The name defaults to the part of the email before `@`. |
+| `user invite [--name NAME] [--group USERGROUP...] [--comment TEXT] <email>` | Creates a user and prints its invitation (`invite:<token>`). The user connects once with it to link a public key. Refused with `--disable-invite`. |
+| `user update [options] USER...` | Changes users. Options: `--name`, `--email`, `--assign-role` and `--unassign-role` (`admin`, `listhosts`), `--assign-group` and `--unassign-group`, `--gen_invite` (new invitation token, refused with `--disable-invite`), `--remove_invite`. Removing the admin role of the last admin is refused. |
 | `user ls`, `user inspect`, `user rm` | Lists, shows or removes users. Removing the last admin is refused. |
+
+Outside the interactive shell, the remote command is split again by sshportal: quote the key twice, for example `ssh -p 2222 admin@portal user create --key "'$(cat bob.pub)'" bob@example.com`.
 
 ### userkey
 
@@ -421,6 +432,8 @@ An instance that no longer exists stays in the list as stopped, and the sessions
 
 The instances compare the dates written by each other: keep their clocks in sync (NTP), and give them the same time zone. With MariaDB or MySQL and `loc=Local` in the connection string, as the packages do, the dates are stored without time zone. An instance whose clock or time zone differs can be shown as stopped while it runs.
 
+`--disable-invite` only applies to the instance it is set on: set it on all of them to disable the invitations.
+
 At startup, each instance applies the database migrations it knows. Upgrade one instance first, let it migrate the database, then upgrade the others.
 
 ---
@@ -455,7 +468,7 @@ ssh web1@portal
 - Several instances can share one database.
 - Connection to the hosts with a key, directly or through another host (hop).
 - Users, user keys (several per user), hosts, keys, groups, ACLs with validity dates, roles.
-- User invitations: users link their own public key.
+- Users created with their public key, or invited to link it themselves (invitations can be disabled).
 - Generation of the command that installs a key on a host.
 - Private keys encrypted in the database.
 - Host keys learned at the first connection and shared by all users.

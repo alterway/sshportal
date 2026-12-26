@@ -91,6 +91,11 @@ func main() {
 					Sources: cli.EnvVars("SSHPORTAL_ACL_CHECK_CMD"),
 					Usage:   "Execute external command to check ACL",
 				},
+				&cli.BoolFlag{
+					Name:    "disable-invite",
+					Sources: cli.EnvVars("SSHPORTAL_DISABLE_INVITE"),
+					Usage:   "Disable the invitations on this instance: 'user invite', 'user update --gen_invite' and the 'invite:<token>' logins are refused; create the users with 'user create --key'",
+				},
 				&cli.DurationFlag{
 					Name:    "session-retention-duration",
 					Sources: cli.EnvVars("SSHPORTAL_SESSION_RETENTION_DURATION"),

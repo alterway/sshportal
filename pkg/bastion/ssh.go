@@ -33,6 +33,7 @@ type authContext struct {
 	dbDriver, dbURL string
 	bindAddr        string
 	nodeName        string
+	inviteDisabled  bool
 	authMethod      string
 	authSuccess     bool
 }
@@ -271,19 +272,20 @@ func ShellHandler(s gliderssh.Session, version, gitSha, gitTag string) {
 	panic("should not happen")
 }
 
-func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string) gliderssh.PasswordHandler {
+func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string, inviteDisabled bool) gliderssh.PasswordHandler {
 	return func(ctx gliderssh.Context, pass string) bool {
 		actx := &authContext{
-			db:            db,
-			inputUsername: ctx.User(),
-			logsLocation:  logsLocation,
-			aclCheckCmd:   aclCheckCmd,
-			aesKey:        aesKey,
-			dbDriver:      dbDriver,
-			dbURL:         dbURL,
-			bindAddr:      bindAddr,
-			nodeName:      nodeName,
-			authMethod:    "password",
+			db:             db,
+			inputUsername:  ctx.User(),
+			logsLocation:   logsLocation,
+			aclCheckCmd:    aclCheckCmd,
+			aesKey:         aesKey,
+			dbDriver:       dbDriver,
+			dbURL:          dbURL,
+			bindAddr:       bindAddr,
+			nodeName:       nodeName,
+			inviteDisabled: inviteDisabled,
+			authMethod:     "password",
 		}
 		actx.authSuccess = actx.userType() == userTypeHealthcheck
 		ctx.SetValue(authContextKey, actx)
@@ -312,20 +314,21 @@ func PrivateKeyFromDB(db *gorm.DB, aesKey string) func(*gliderssh.Server) error 
 	}
 }
 
-func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string) gliderssh.PublicKeyHandler {
+func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string, inviteDisabled bool) gliderssh.PublicKeyHandler {
 	return func(ctx gliderssh.Context, key gliderssh.PublicKey) error {
 		actx := &authContext{
-			db:            db,
-			inputUsername: ctx.User(),
-			logsLocation:  logsLocation,
-			aclCheckCmd:   aclCheckCmd,
-			aesKey:        aesKey,
-			dbDriver:      dbDriver,
-			dbURL:         dbURL,
-			bindAddr:      bindAddr,
-			nodeName:      nodeName,
-			authMethod:    "pubkey",
-			authSuccess:   true,
+			db:             db,
+			inputUsername:  ctx.User(),
+			logsLocation:   logsLocation,
+			aclCheckCmd:    aclCheckCmd,
+			aesKey:         aesKey,
+			dbDriver:       dbDriver,
+			dbURL:          dbURL,
+			bindAddr:       bindAddr,
+			nodeName:       nodeName,
+			inviteDisabled: inviteDisabled,
+			authMethod:     "pubkey",
+			authSuccess:    true,
 		}
 		ctx.SetValue(authContextKey, actx)
 
@@ -355,6 +358,10 @@ func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriv
 		}
 
 		if actx.userType() == userTypeInvite {
+			if actx.inviteDisabled {
+				actx.err = fmt.Errorf("invitations are disabled on this server: ask an administrator to add your key")
+				return nil
+			}
 			inputToken := strings.Split(actx.inputUsername, ":")[1]
 
 			if len(inputToken) == 0 {

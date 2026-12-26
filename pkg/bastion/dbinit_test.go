@@ -67,7 +67,7 @@ func TestMigrationSessionNode(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 
-	if err := DBInit(db, "", "test"); err != nil {
+	if err := DBInit(db, "", "test", false); err != nil {
 		t.Fatalf("%v", err)
 	}
 	for _, column := range dbmodels.SessionNewColumns {
@@ -112,7 +112,7 @@ func TestDefaultObjectsOnlyInNewDatabase(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	}
-	if err := DBInit(db, "", "test"); err != nil {
+	if err := DBInit(db, "", "test", false); err != nil {
 		t.Fatalf("%v", err)
 	}
 
@@ -153,7 +153,7 @@ func TestMigrationRemoveHostPasswords(t *testing.T) {
 	if err := db.Exec("DELETE FROM migrations WHERE id = ?", "37").Error; err != nil {
 		t.Fatalf("%v", err)
 	}
-	if err := DBInit(db, "", "test"); err != nil {
+	if err := DBInit(db, "", "test", false); err != nil {
 		t.Fatalf("%v", err)
 	}
 
