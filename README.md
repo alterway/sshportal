@@ -53,12 +53,22 @@ The main objects, all stored in the database:
 
 - Users are identified by their SSH public keys (user keys). A user can have several keys.
 - Hosts are the servers behind the bastion. Each host has a connection URL and a key (or a password) that sshportal uses to log in to it.
-- Keys are the private keys sshportal uses to log in to the hosts. Two keys are created at the first start: `default`, used for the hosts, and `host`, the identity of the sshportal server itself.
+- Keys are the private keys sshportal uses to log in to the hosts. Two keys are created with a new database: `default`, used for the hosts, and `host`, the identity of the sshportal server itself.
 - User groups and host groups gather users and hosts. Everything starts in a group named `default`.
 - ACLs link user groups to host groups and allow or deny access.
 - Roles give rights in the shell: `admin` for everything, `listhosts` to list and inspect hosts.
 
-The first user is created at the first start: it is named after the system user running the server (`root` if it can't be found, `sshportal` with the packages), it has the `admin` role, and its invitation token is printed in the logs.
+### Default objects
+
+When the database is new (it has no user yet), sshportal creates:
+
+- the `default` key, user group and host group;
+- an ACL allowing the `default` user group to reach the `default` host group;
+- the first user. It is named after the system user running the server (`root` if it can't be found, `sshportal` with the packages), it has the `admin` role, and its invitation token is printed in the logs. To choose this token, for an automated installation for example, set the `SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN` environment variable before the first start. Keep it secret: it gives the admin account to whoever uses it first.
+
+These objects are not created again afterwards: you can remove or rename them. Without the `default` key, `host create` needs `--key` or `--password`. Without the `default` groups, `host create` and `user invite` without `--group` create the host or the user in no group, so without any access.
+
+The `host` key is the exception: sshportal can't start without it. If it is missing, a new one is generated at startup, with a warning in the logs, and the SSH clients see a changed host key. Don't remove it.
 
 ---
 
@@ -201,6 +211,8 @@ Demo:
 
 Durations are written like `90s`, `30m` or `240h`.
 
+The `SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN` environment variable sets the invitation token of the first user, when the database is new (see [Default objects](#default-objects)).
+
 The program has two other commands: `sshportal healthcheck` (see [Healthcheck](#healthcheck)) and `sshportal --version`.
 
 ---
@@ -212,7 +224,7 @@ When a user connects to a host, sshportal looks for the ACLs that are linked bot
 - If there are none, access is denied.
 - Otherwise, the ACL with the smallest weight decides: `allow` or `deny`.
 
-At the first start, an ACL allows the `default` user group to reach the `default` host group. As new users and hosts go to these groups by default, everyone can reach every host until you change this ACL or the groups.
+With a new database, an ACL allows the `default` user group to reach the `default` host group. As new users and hosts go to these groups by default, everyone can reach every host until you change this ACL or the groups.
 
 Dates are written `YYYY-MM-DD HH:MM`, in the server's time zone, for example `acl create --ug interns --hg web --inception "2026-01-05 08:00" --expiration "2026-03-31 18:00"`.
 

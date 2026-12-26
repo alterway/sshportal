@@ -80,3 +80,49 @@ func TestMigrationSessionNode(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// The default objects are created in a new database only; the host key is
+// created again when missing (sshportal can't start without it).
+func TestDefaultObjectsOnlyInNewDatabase(t *testing.T) {
+	db, tmpDir, err := SetupBase("")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	count := func(model interface{}, where string, args ...interface{}) int64 {
+		t.Helper()
+		var n int64
+		if err := db.Model(model).Where(where, args...).Count(&n).Error; err != nil {
+			t.Fatalf("%v", err)
+		}
+		return n
+	}
+	// created by SetupBase on a new database
+	if count(&dbmodels.SSHKey{}, "name IN ?", []string{"default", "host"}) != 2 ||
+		count(&dbmodels.HostGroup{}, "name = ?", "default") != 1 ||
+		count(&dbmodels.UserGroup{}, "name = ?", "default") != 1 ||
+		count(&dbmodels.ACL{}, "1 = 1") != 1 ||
+		count(&dbmodels.User{}, "1 = 1") != 1 {
+		t.Fatalf("default objects missing in a new database")
+	}
+
+	for _, model := range []interface{}{&dbmodels.SSHKey{}, &dbmodels.HostGroup{}, &dbmodels.UserGroup{}, &dbmodels.ACL{}} {
+		if err := db.Unscoped().Where("1 = 1").Delete(model).Error; err != nil {
+			t.Fatalf("%v", err)
+		}
+	}
+	if err := DBInit(db, "", "test"); err != nil {
+		t.Fatalf("%v", err)
+	}
+
+	if n := count(&dbmodels.HostGroup{}, "1 = 1") + count(&dbmodels.UserGroup{}, "1 = 1") + count(&dbmodels.ACL{}, "1 = 1"); n != 0 {
+		t.Errorf("%d default groups or ACLs created again in an existing database", n)
+	}
+	if count(&dbmodels.SSHKey{}, "name = ?", "default") != 0 {
+		t.Errorf("default key created again in an existing database")
+	}
+	if count(&dbmodels.SSHKey{}, "name = ?", "host") != 1 {
+		t.Errorf("host key not created again")
+	}
+}

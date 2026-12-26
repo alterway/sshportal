@@ -170,34 +170,33 @@ func DBInit(db *gorm.DB, aesKey, node string) error {
 
 	dbmodels.NewEvent("system", "migrated").Log(db)
 
+	// the roles are used by the code: always there
 	if err := ensureRoles(db, UserAdmin, "listhosts"); err != nil {
 		return err
 	}
 
-	if err := ensureSSHKey(db, UserDefault, aesKey); err != nil {
+	// the default objects are only created in a new database (without user,
+	// so that a first start interrupted before the admin's creation is
+	// completed by the next one): removed or renamed afterwards, they are
+	// not created again
+	var users int64
+	if err := db.Table("users").Count(&users).Error; err != nil {
 		return err
 	}
+	if users == 0 {
+		if err := createDefaultObjects(db, aesKey); err != nil {
+			return err
+		}
+	}
 
-	defaultHostGroup, err := ensureDefaultHostGroup(db)
+	// the server's identity, needed to start: created again if it is missing,
+	// which changes the identity seen by the clients
+	created, err := ensureSSHKey(db, "host", aesKey)
 	if err != nil {
 		return err
 	}
-
-	defaultUserGroup, err := ensureDefaultUserGroup(db)
-	if err != nil {
-		return err
-	}
-
-	if err := ensureDefaultACL(db, defaultUserGroup, defaultHostGroup); err != nil {
-		return err
-	}
-
-	if err := ensureAdminUser(db, defaultUserGroup); err != nil {
-		return err
-	}
-
-	if err := ensureSSHKey(db, "host", aesKey); err != nil {
-		return err
+	if created && users > 0 {
+		log.Printf("warning: the host key of sshportal was missing, a new one was generated: the SSH clients will see a changed host key")
 	}
 
 	warnACLHostPatterns(db)
@@ -256,28 +255,55 @@ func ensureRoles(db *gorm.DB, names ...string) error {
 	return nil
 }
 
-func ensureSSHKey(db *gorm.DB, name, aesKey string) error {
-	var count int64
-	if err := db.Table("ssh_keys").Where("name = ?", name).Count(&count).Error; err != nil {
+// createDefaultObjects creates the objects of a new database: the `default`
+// key, user group and host group, an ACL allowing the latter to reach the
+// former, and the first admin.
+func createDefaultObjects(db *gorm.DB, aesKey string) error {
+	if _, err := ensureSSHKey(db, UserDefault, aesKey); err != nil {
 		return err
 	}
+
+	defaultHostGroup, err := ensureDefaultHostGroup(db)
+	if err != nil {
+		return err
+	}
+
+	defaultUserGroup, err := ensureDefaultUserGroup(db)
+	if err != nil {
+		return err
+	}
+
+	if err := ensureDefaultACL(db, defaultUserGroup, defaultHostGroup); err != nil {
+		return err
+	}
+
+	return ensureAdminUser(db, defaultUserGroup)
+}
+
+// ensureSSHKey creates the key if there is none with this name, telling
+// whether it did.
+func ensureSSHKey(db *gorm.DB, name, aesKey string) (bool, error) {
+	var count int64
+	if err := db.Table("ssh_keys").Where("name = ?", name).Count(&count).Error; err != nil {
+		return false, err
+	}
 	if count > 0 {
-		return nil
+		return false, nil
 	}
 
 	key, err := crypto.NewSSHKey("ed25519", 1)
 	if err != nil {
-		return err
+		return false, err
 	}
 	key.Name = name
 	key.Comment = CommentDefault
 
 	if aesKey != "" {
 		if err := crypto.EncryptField(aesKey, &key.PrivKey); err != nil {
-			return fmt.Errorf("failed to encrypt PrivKey %d: %v", key.ID, err)
+			return false, fmt.Errorf("failed to encrypt PrivKey %d: %v", key.ID, err)
 		}
 	}
-	return db.Create(&key).Error
+	return true, db.Create(&key).Error
 }
 
 func ensureDefaultHostGroup(db *gorm.DB) (dbmodels.HostGroup, error) {
