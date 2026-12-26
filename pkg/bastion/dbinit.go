@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"os"
 	"os/user"
+	"strconv"
 	"strings"
 
 	"github.com/alterway/sshportal/pkg/crypto"
@@ -23,6 +24,26 @@ const (
 	UserDefault    = "default"
 	CommentDefault = "created by sshportal"
 )
+
+// LastMigrationID is the last database migration known by this instance (set
+// by DBInit).
+var LastMigrationID string
+
+// databaseMigrationID returns the last migration applied to the database
+// (possibly by a newer instance): the greatest numeric ID.
+func databaseMigrationID(db *gorm.DB) (string, error) {
+	var ids []string
+	if err := db.Table("migrations").Pluck("id", &ids).Error; err != nil {
+		return "", err
+	}
+	last, lastNum := "", -1
+	for _, id := range ids {
+		if num, err := strconv.Atoi(id); err == nil && num > lastNum {
+			last, lastNum = id, num
+		}
+	}
+	return last, nil
+}
 
 // Old migrations have been removed in v1.31.0
 // Upgrading from a very old release is not supported
@@ -49,7 +70,7 @@ func DBInit(db *gorm.DB, aesKey, node string) error {
 	log.SetOutput(io.Discard)
 	log.SetOutput(os.Stderr)
 
-	m := gormigrate.New(db, gormigrate.DefaultOptions, []*gormigrate.Migration{
+	migrations := []*gormigrate.Migration{
 		{
 			ID: "33",
 			Migrate: func(tx *gorm.DB) error {
@@ -112,7 +133,17 @@ func DBInit(db *gorm.DB, aesKey, node string) error {
 			},
 			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
 		},
-	})
+		{
+			// instances sharing the database (see dbmodels.Node); a new table
+			ID: "36",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&dbmodels.Node{})
+			},
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+	}
+	LastMigrationID = migrations[len(migrations)-1].ID
+	m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
 
 	// Only runs if the `migrations` table is empty (fresh install):
 	// creates the final schema directly and marks "33" as already applied.
@@ -129,6 +160,7 @@ func DBInit(db *gorm.DB, aesKey, node string) error {
 			&dbmodels.ACL{},
 			&dbmodels.Session{},
 			&dbmodels.Event{},
+			&dbmodels.Node{},
 		)
 	})
 

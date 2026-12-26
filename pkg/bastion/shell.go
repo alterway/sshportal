@@ -1414,6 +1414,20 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 				fmt.Fprintf(s, "debug mode (server): %v\n", actx.debug)
 				hostname, _ := os.Hostname()
 				fmt.Fprintf(s, "Hostname: %s\n", hostname)
+				fmt.Fprintf(s, "Node name: %s\n", actx.nodeName)
+				dbMigration, err := databaseMigrationID(db)
+				if err != nil {
+					dbMigration = fmt.Sprintf("error: %v", err)
+				}
+				fmt.Fprintf(s, "DB migration (node/database): %s/%s\n", LastMigrationID, dbMigration)
+				if versions, err := runningNodeVersions(db, time.Now()); err != nil {
+					fmt.Fprintf(s, "Running nodes: error: %v\n", err)
+				} else {
+					fmt.Fprintf(s, "Running nodes: %d\n", countNodes(versions))
+					if warning := nodeVersionsWarning(versions); warning != "" {
+						fmt.Fprintf(s, "%sWarning: %s%s\n", FgRed, warning, Reset)
+					}
+				}
 				fmt.Fprintf(s, "CPUs: %d\n", runtime.NumCPU())
 				fmt.Fprintf(s, "Demo mode: %v\n", actx.demo)
 				fmt.Fprintf(s, "DB Driver: %s\n", actx.dbDriver)
@@ -2539,6 +2553,99 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return dbmodels.UserKeysByUserID(db, []string{fmt.Sprint(user.ID)}).Unscoped().Delete(&dbmodels.UserKey{}).Error
 						}
 						return dbmodels.UserKeysByIdentifiers(db, cmd.Args().Slice()).Unscoped().Delete(&dbmodels.UserKey{}).Error
+					},
+				},
+			},
+		}, {
+			Name:  "node",
+			Usage: "Manages the sshportal instances sharing the database",
+			Commands: []*cli.Command{
+				{
+					Name:  "ls",
+					Usage: "Lists the instances, warning if the running ones don't have the same version",
+					Flags: []cli.Flag{
+						&cli.BoolFlag{Name: FlagQuietName, Aliases: []string{"q"}, Usage: "Only display names"},
+					},
+					Action: func(c context.Context, cmd *cli.Command) error {
+						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
+							return err
+						}
+
+						var nodes []dbmodels.Node
+						if err := db.Order("name").Find(&nodes).Error; err != nil {
+							return err
+						}
+
+						if cmd.Bool(FlagQuietName) {
+							for _, node := range nodes {
+								fmt.Fprintln(s, node.Name)
+							}
+							return nil
+						}
+
+						now := time.Now()
+						table := tablewriter.NewTable(s,
+							tablewriter.WithRendition(tw.Rendition{
+								Symbols: tw.NewSymbols(tw.StyleRounded),
+							}),
+						)
+						table.Header(
+							"Name",
+							"State",
+							"Version",
+							"Git SHA",
+							"Migration",
+							"Bind",
+							"Started",
+							"Last seen",
+						)
+						versions := map[string][]string{}
+						for _, node := range nodes {
+							state := "stopped"
+							if nodeAlive(node, now) {
+								state = "running"
+								versions[node.FullVersion()] = append(versions[node.FullVersion()], node.Name)
+							}
+							if err := table.Append(
+								node.Name,
+								state,
+								node.Version,
+								node.GitSha,
+								node.Migration,
+								node.BindAddr,
+								utils.Time(node.StartedAt),
+								utils.RelTime(node.LastSeenAt, now, "ago", ""),
+							); err != nil {
+								return fmt.Errorf("can't add data to the row: %v", err)
+							}
+						}
+						caption := fmt.Sprintf("Total: %d nodes, %d running", len(nodes), countNodes(versions))
+						table.Caption(tw.Caption{
+							Text:  caption,
+							Spot:  tw.SpotBottomCenter,
+							Align: tw.AlignCenter,
+						})
+						if err := table.Render(); err != nil {
+							return fmt.Errorf("table rendering failed: %v", err)
+						}
+						if warning := nodeVersionsWarning(versions); warning != "" {
+							fmt.Fprintf(s, "%sWarning: %s%s\n", FgRed, warning, Reset)
+						}
+						return nil
+					},
+				}, {
+					Name:      "rm",
+					Usage:     "Removes one or more stopped instances (a running one would register again)",
+					ArgsUsage: "NODE...",
+					Action: func(c context.Context, cmd *cli.Command) error {
+						if cmd.NArg() < 1 {
+							return cli.ShowSubcommandHelp(cmd)
+						}
+						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
+							return err
+						}
+
+						return removeNodes(db, cmd.Args().Slice(), time.Now())
 					},
 				},
 			},

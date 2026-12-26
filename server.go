@@ -122,6 +122,16 @@ func server(c *serverConfig) (err error) {
 		return err
 	}
 
+	// registration of this instance in the nodes table, and its heartbeat
+	if err = bastion.StartNode(db, bastion.NodeInfo{
+		Name:     c.nodeName,
+		Version:  GitTag,
+		GitSha:   GitSha,
+		BindAddr: c.bindAddr,
+	}); err != nil {
+		return fmt.Errorf("node registration: %w", err)
+	}
+
 	// periodic cleanup of closed sessions older than the configured retention duration
 	bastion.StartSessionCleanupJob(db, bastion.SessionCleanupConfig{
 		Interval:   c.sessionCleanupInterval,

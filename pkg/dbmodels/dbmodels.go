@@ -152,6 +152,31 @@ type Session struct {
 	ClientAddr string `gorm:"size:255" valid:"optional"`
 }
 
+// Node is an sshportal instance using the database (several instances can
+// share it): registered at its startup, LastSeenAt updated periodically by its
+// heartbeat (an instance not seen for a while is stopped); created by
+// migration 36.
+type Node struct {
+	ID        uint `gorm:"primarykey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	// the --node-name of the instance
+	Name    string `gorm:"size:255;uniqueIndex:uix_nodes_name" valid:"required"`
+	Version string `gorm:"size:255" valid:"optional"`
+	GitSha  string `gorm:"size:255" valid:"optional"`
+	// last database migration known by the instance
+	Migration  string    `gorm:"size:255" valid:"optional"`
+	BindAddr   string    `gorm:"size:255" valid:"optional"`
+	StartedAt  time.Time `valid:"optional"`
+	LastSeenAt time.Time `gorm:"index" valid:"optional"`
+}
+
+// FullVersion is the version and git commit of the node, compared between
+// the nodes (a local build has no version).
+func (n Node) FullVersion() string {
+	return fmt.Sprintf("%s (%s)", n.Version, n.GitSha)
+}
+
 // SessionNewColumns are the columns of the sessions table added by migration
 // 35 (see Session).
 var SessionNewColumns = []string{"Node", "ClientAddr"}
