@@ -25,7 +25,7 @@ func SetupBase(aesKey string) (*gorm.DB, string, error) {
 		return nil, "", fmt.Errorf("Can't setup test DB: %v", err)
 	}
 
-	DBInit(db, aesKey)
+	DBInit(db, aesKey, "test")
 
 	return db, tmpDir, nil
 }

@@ -43,7 +43,9 @@ func checkUpgradePath(db *gorm.DB) error {
 	return nil
 }
 
-func DBInit(db *gorm.DB, aesKey string) error {
+// DBInit migrates the database and closes the sessions left active by a
+// previous run of node (see closeNodeActiveSessions).
+func DBInit(db *gorm.DB, aesKey, node string) error {
 	log.SetOutput(io.Discard)
 	log.SetOutput(os.Stderr)
 
@@ -97,6 +99,16 @@ func DBInit(db *gorm.DB, aesKey string) error {
 			ID: "34",
 			Migrate: func(tx *gorm.DB) error {
 				return createMissingIndexes(tx, &dbmodels.Session{}, dbmodels.SessionIndexes)
+			},
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+		{
+			// node and client address of the sessions (see dbmodels.Session);
+			// only the missing columns, without AutoMigrate, so that they can
+			// be added beforehand
+			ID: "35",
+			Migrate: func(tx *gorm.DB) error {
+				return addMissingColumns(tx, &dbmodels.Session{}, dbmodels.SessionNewColumns)
 			},
 			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
 		},
@@ -156,11 +168,34 @@ func DBInit(db *gorm.DB, aesKey string) error {
 		return err
 	}
 
-	// close unclosed connections
-	return db.Table("sessions").Where("status = ?", "active").Updates(&dbmodels.Session{
-		Status: string(dbmodels.SessionStatusClosed),
-		ErrMsg: "sshportal was halted while the connection was still active",
-	}).Error
+	return closeNodeActiveSessions(db, node)
+}
+
+// closeNodeActiveSessions closes the sessions left active by a previous run of
+// this node: those of the other nodes sharing the database are still running.
+// The sessions without node (created before migration 35, or by an older
+// instance) can't be attributed and are closed too, as before.
+func closeNodeActiveSessions(db *gorm.DB, node string) error {
+	return db.Table("sessions").
+		Where("status = ?", string(dbmodels.SessionStatusActive)).
+		Where("node = ? OR node = '' OR node IS NULL", node).
+		Updates(&dbmodels.Session{
+			Status: string(dbmodels.SessionStatusClosed),
+			ErrMsg: "sshportal was halted while the connection was still active",
+		}).Error
+}
+
+func addMissingColumns(db *gorm.DB, model interface{}, fields []string) error {
+	migrator := db.Migrator()
+	for _, field := range fields {
+		if migrator.HasColumn(model, field) {
+			continue
+		}
+		if err := migrator.AddColumn(model, field); err != nil {
+			return fmt.Errorf("add column %s: %w", field, err)
+		}
+	}
+	return nil
 }
 
 func createMissingIndexes(db *gorm.DB, model interface{}, names []string) error {

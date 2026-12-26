@@ -32,6 +32,7 @@ type authContext struct {
 	aesKey          string
 	dbDriver, dbURL string
 	bindAddr        string
+	nodeName        string
 	demo, debug     bool
 	authMethod      string
 	authSuccess     bool
@@ -156,9 +157,11 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 			}
 
 			sess := dbmodels.Session{
-				UserID: actx.user.ID,
-				HostID: host.ID,
-				Status: string(dbmodels.SessionStatusActive),
+				UserID:     actx.user.ID,
+				HostID:     host.ID,
+				Status:     string(dbmodels.SessionStatusActive),
+				Node:       actx.nodeName,
+				ClientAddr: conn.RemoteAddr().String(),
 			}
 			if err = actx.db.Create(&sess).Error; err != nil {
 				ch, _, err2 := newChan.Accept()
@@ -272,7 +275,7 @@ func ShellHandler(s gliderssh.Session, version, gitSha, gitTag string) {
 	panic("should not happen")
 }
 
-func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr string, demo bool) gliderssh.PasswordHandler {
+func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string, demo bool) gliderssh.PasswordHandler {
 	return func(ctx gliderssh.Context, pass string) bool {
 		actx := &authContext{
 			db:            db,
@@ -283,6 +286,7 @@ func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDrive
 			dbDriver:      dbDriver,
 			dbURL:         dbURL,
 			bindAddr:      bindAddr,
+			nodeName:      nodeName,
 			demo:          demo,
 			authMethod:    "password",
 		}
@@ -313,7 +317,7 @@ func PrivateKeyFromDB(db *gorm.DB, aesKey string) func(*gliderssh.Server) error 
 	}
 }
 
-func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr string, demo bool) gliderssh.PublicKeyHandler {
+func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr, nodeName string, demo bool) gliderssh.PublicKeyHandler {
 	return func(ctx gliderssh.Context, key gliderssh.PublicKey) error {
 		actx := &authContext{
 			db:            db,
@@ -324,6 +328,7 @@ func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriv
 			dbDriver:      dbDriver,
 			dbURL:         dbURL,
 			bindAddr:      bindAddr,
+			nodeName:      nodeName,
 			demo:          demo,
 			authMethod:    "pubkey",
 			authSuccess:   true,

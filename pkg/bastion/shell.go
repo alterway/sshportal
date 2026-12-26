@@ -2632,6 +2632,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							"ID",
 							"User",
 							"Host",
+							"Node",
 							"Status",
 							"Start",
 							"Duration",
@@ -2659,10 +2660,15 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							if session.User != nil {
 								username = session.User.Name
 							}
+							node := naMessage
+							if session.Node != "" {
+								node = session.Node
+							}
 							if err := table.Append(
 								fmt.Sprintf("%d", session.ID),
 								username,
 								hostname,
+								node,
 								session.Status,
 								utils.Time(session.CreatedAt),
 								duration,

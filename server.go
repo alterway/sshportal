@@ -26,6 +26,7 @@ type serverConfig struct {
 	dbDriver, dbURL          string
 	logsLocation             string
 	bindAddr                 string
+	nodeName                 string
 	debug, demo              bool
 	idleTimeout              time.Duration
 	aclCheckCmd              string
@@ -41,6 +42,7 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 		dbDriver:                 c.String("db-driver"),
 		dbURL:                    c.String("db-conn"),
 		bindAddr:                 c.String("bind-address"),
+		nodeName:                 c.String("node-name"),
 		debug:                    c.Bool("debug"),
 		demo:                     c.Bool("demo"),
 		logsLocation:             c.String("logs-location"),
@@ -55,6 +57,13 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 	case 0, 16, 24, 32:
 	default:
 		return nil, fmt.Errorf("invalid aes key size, should be 16 or 24, 32")
+	}
+	if ret.nodeName == "" {
+		hostname, err := os.Hostname()
+		if err != nil {
+			return nil, fmt.Errorf("can't get the hostname, set --node-name: %w", err)
+		}
+		ret.nodeName = hostname
 	}
 	return ret, nil
 }
@@ -109,7 +118,7 @@ func server(c *serverConfig) (err error) {
 		return err
 	}
 
-	if err = bastion.DBInit(db, c.aesKey); err != nil {
+	if err = bastion.DBInit(db, c.aesKey, c.nodeName); err != nil {
 		return err
 	}
 
@@ -160,8 +169,8 @@ func server(c *serverConfig) (err error) {
 
 	for _, opt := range []gliderssh.Option{
 		// custom PublicKeyAuth handler
-		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.demo)),
-		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.demo)),
+		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.demo)),
+		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.nodeName, c.demo)),
 		// retrieve sshportal SSH private key from database
 		bastion.PrivateKeyFromDB(db, c.aesKey),
 	} {

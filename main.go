@@ -46,6 +46,11 @@ func main() {
 					Usage:   "SSH server bind address",
 				},
 				&cli.StringFlag{
+					Name:    "node-name",
+					Sources: cli.EnvVars("SSHPORTAL_NODE_NAME"),
+					Usage:   "Name of this instance, recorded in its sessions, when several instances share the database (default: the hostname)",
+				},
+				&cli.StringFlag{
 					Name:    "db-driver",
 					Sources: cli.EnvVars("SSHPORTAL_DB_DRIVER"),
 					Value:   "sqlite3",

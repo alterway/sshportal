@@ -143,7 +143,18 @@ type Session struct {
 	HostID  uint   `valid:"optional" gorm:"default:NULL"`
 	ErrMsg  string `valid:"optional"`
 	Comment string `valid:"optional"`
+	// Node is the name of the sshportal instance which handles the session
+	// (several instances can share the database), and ClientAddr the address
+	// of the client; both added by migration 35, empty on the older sessions.
+	// Not indexed: the startup closing of the node's active sessions goes
+	// through idx_sessions_status_stopped_at.
+	Node       string `gorm:"size:255" valid:"optional"`
+	ClientAddr string `gorm:"size:255" valid:"optional"`
 }
+
+// SessionNewColumns are the columns of the sessions table added by migration
+// 35 (see Session).
+var SessionNewColumns = []string{"Node", "ClientAddr"}
 
 // SessionIndexes are the indexes of the sessions table, by name (see Session).
 var SessionIndexes = []string{
