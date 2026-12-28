@@ -156,6 +156,13 @@ func DBInit(db *gorm.DB, aesKey, node string, inviteDisabled bool) error {
 			Migrate:  hashInviteTokens,
 			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
 		},
+		{
+			// foreign key of the hops (hosts.hop_id), missing from the
+			// databases created before gorm v2 (see addHopForeignKey)
+			ID:       "39",
+			Migrate:  addHopForeignKey,
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
 	}
 	LastMigrationID = migrations[len(migrations)-1].ID
 	m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
@@ -539,6 +546,63 @@ func removeHostPasswords(tx *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// addHopForeignKey creates the foreign key of hosts.hop_id (ON DELETE SET
+// NULL), declared by dbmodels.Host but missing from the databases created
+// before gorm v2, where deleting a host left the hosts using it as hop with a
+// hop_id that designates no host. Those hop_id are emptied first (the hosts
+// are then reached directly, as the previous versions silently did, while
+// the connections through a hop not found are now refused): each one is
+// logged, to set the right hop again with 'host update --hop'.
+func addHopForeignKey(tx *gorm.DB) error {
+	type orphan struct {
+		ID    uint
+		Name  string
+		HopID uint
+	}
+	var orphans []orphan
+	// the subquery on the same table is in a SELECT, not in the UPDATE
+	// (refused by MySQL)
+	if err := tx.Raw("SELECT id, name, hop_id FROM hosts WHERE hop_id IS NOT NULL AND hop_id NOT IN (SELECT id FROM hosts)").
+		Scan(&orphans).Error; err != nil {
+		return err
+	}
+	if len(orphans) > 0 {
+		ids := make([]uint, 0, len(orphans))
+		for _, o := range orphans {
+			ids = append(ids, o.ID)
+			if o.HopID != 0 {
+				log.Printf("warning: host %q: its hop (id %d) does not exist, hop removed: it is now reached directly, set its hop again with 'host update --hop' if needed", o.Name, o.HopID)
+			}
+		}
+		if err := tx.Exec("UPDATE hosts SET hop_id = NULL WHERE id IN ?", ids).Error; err != nil {
+			return fmt.Errorf("failed to remove the hops not found: %w", err)
+		}
+	}
+	if tx.Migrator().HasConstraint(&dbmodels.Host{}, "Hop") {
+		return nil
+	}
+	if tx.Name() != "sqlite" {
+		return tx.Migrator().CreateConstraint(&dbmodels.Host{}, "Hop")
+	}
+	// SQLite can't add a constraint: the table is recreated, copied then
+	// dropped, and dropping it with the foreign keys checked would apply
+	// their ON DELETE (hop_id emptied, groups of the hosts deleted...). The
+	// pragma applies to a connection, outside of a transaction.
+	return tx.Connection(func(conn *gorm.DB) error {
+		var enabled int
+		if err := conn.Raw("PRAGMA foreign_keys").Scan(&enabled).Error; err != nil {
+			return err
+		}
+		if enabled == 1 {
+			if err := conn.Exec("PRAGMA foreign_keys = OFF").Error; err != nil {
+				return err
+			}
+			defer conn.Exec("PRAGMA foreign_keys = ON")
+		}
+		return conn.Migrator().CreateConstraint(&dbmodels.Host{}, "Hop")
+	})
 }
 
 func migrateToGormV2(db *gorm.DB) error {

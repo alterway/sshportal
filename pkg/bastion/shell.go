@@ -1018,6 +1018,10 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 									return err
 								}
 								hop = hopHost.Name
+								if hop == "" {
+									// connections to this host are refused
+									hop = fmt.Sprintf("#%d (not found)", host.HopID)
+								}
 							} else {
 								hop = ""
 							}

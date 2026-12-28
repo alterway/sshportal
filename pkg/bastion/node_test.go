@@ -168,7 +168,7 @@ func TestDatabaseMigrationID(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	if LastMigrationID != "38" {
+	if LastMigrationID != "39" {
 		t.Errorf("LastMigrationID %q", LastMigrationID)
 	}
 	// a newer instance applied a migration unknown to this one

@@ -492,7 +492,7 @@ ssh web1@portal
 - Data stored in SQLite, MariaDB, MySQL or PostgreSQL.
 - Several instances can share one database.
 - Unknown keys rejected at authentication, ban of the addresses with too many failures, invitation tokens stored hashed.
-- Connection to the hosts with a key, directly or through another host (hop).
+- Connection to the hosts with a key, directly or through another host (hop). A connection is refused, and logged, when a hop of the chain can't be found or the hops form a loop (instead of going on directly to the host, bypassing the hop). Deleting a host removes it as hop of the others (foreign key `ON DELETE SET NULL`). When upgrading, the hops of an older database that designate no host are removed, with a warning in the logs for each host, which is then reached directly: set its hop again with `host update --hop` if needed.
 - Users, user keys (several per user), hosts, keys, groups, ACLs with validity dates, roles.
 - Users created with their public key, or invited to link it themselves (invitations can be disabled).
 - Generation of the command that installs a key on a host.

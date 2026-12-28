@@ -132,7 +132,9 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 		case dbmodels.BastionSchemeSSH:
 			sessionConfigs := make([]sessionConfig, 0)
 			currentHost := host
+			visited := map[uint]bool{}
 			for currentHost != nil {
+				visited[currentHost.ID] = true
 				clientConfig, err2 := bastionClientConfig(ctx, currentHost)
 				if err2 != nil {
 					ch, _, err3 := newChan.Accept()
@@ -150,17 +152,25 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 					LogsLocation: actx.logsLocation,
 					LoggingMode:  currentHost.Logging,
 				}}, sessionConfigs...)
-				if currentHost.HopID != 0 {
-					var newHost dbmodels.Host
-					if err := actx.db.Model(currentHost).Association("Hop").Find(&newHost); err != nil {
-						log.Printf("Error: %v", err)
+				if currentHost.HopID == 0 {
+					currentHost = nil
+					continue
+				}
+				// a hop that cannot be found (or a loop of hops) refuses the
+				// connection: going on directly to the host would bypass the
+				// bastion the hop stands for
+				hop, err2 := hopOf(actx.db, currentHost, visited)
+				if err2 != nil {
+					log.Printf("Error: connection refused: sshUser=%q remote=%q host=%q: %v", conn.User(), conn.RemoteAddr(), host.Name, err2)
+					ch, _, err3 := newChan.Accept()
+					if err3 != nil {
 						return
 					}
-					hostname := newHost.Name
-					currentHost, _ = dbmodels.HostByName(actx.db, hostname)
-				} else {
-					currentHost = nil
+					fmt.Fprintf(ch, "error: %v\n", err2)
+					_ = ch.Close()
+					return
 				}
+				currentHost = hop
 			}
 
 			sess := dbmodels.Session{
@@ -208,6 +218,23 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 	default: // shell
 		DefaultChannelHandler(srv, conn, newChan, ctx)
 	}
+}
+
+// hopOf returns the hop of host (host.HopID != 0), with its SSH key. visited
+// holds the IDs of the hosts already in the chain: a hop among them is a loop.
+func hopOf(db *gorm.DB, host *dbmodels.Host, visited map[uint]bool) (*dbmodels.Host, error) {
+	if visited[host.HopID] {
+		return nil, fmt.Errorf("loop in the hops of host %q (hop id %d)", host.Name, host.HopID)
+	}
+	var hop dbmodels.Host
+	res := db.Preload("SSHKey").Where("id = ?", host.HopID).Limit(1).Find(&hop)
+	if res.Error != nil {
+		return nil, fmt.Errorf("hop of host %q: %w", host.Name, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return nil, fmt.Errorf("hop of host %q not found (hop id %d)", host.Name, host.HopID)
+	}
+	return &hop, nil
 }
 
 func bastionClientConfig(ctx gliderssh.Context, host *dbmodels.Host) (*ssh.ClientConfig, error) {

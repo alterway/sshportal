@@ -174,3 +174,81 @@ func TestMigrationRemoveHostPasswords(t *testing.T) {
 		}
 	}
 }
+
+// Migration 39 empties the hops that designate no host, then creates the
+// foreign key of hosts.hop_id, missing from the databases created before gorm
+// v2.
+func TestMigrationHopForeignKey(t *testing.T) {
+	db, tmpDir, err := SetupBase("")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	migrator := db.Migrator()
+	if !migrator.HasConstraint(&dbmodels.Host{}, "Hop") {
+		t.Fatalf("foreign key of the hops missing from a new database")
+	}
+	// an older database: without the foreign key, with hops not found
+	if err := migrator.DropConstraint(&dbmodels.Host{}, "Hop"); err != nil {
+		t.Fatalf("drop constraint: %v", err)
+	}
+	if migrator.HasConstraint(&dbmodels.Host{}, "Hop") {
+		t.Fatalf("foreign key of the hops not dropped")
+	}
+	hop := dbmodels.Host{Name: "hop", URL: "ssh://root@hop.example.org"}
+	if err := db.Create(&hop).Error; err != nil {
+		t.Fatalf("create host: %v", err)
+	}
+	var group dbmodels.HostGroup
+	if err := dbmodels.HostGroupsByIdentifiers(db, []string{"default"}).First(&group).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	hosts := []dbmodels.Host{
+		{Name: "through-hop", URL: "ssh://root@example.org", HopID: hop.ID, Groups: []*dbmodels.HostGroup{&group}},
+		{Name: "hop-not-found", URL: "ssh://root@example.org", HopID: hop.ID + 1000},
+		{Name: "direct", URL: "ssh://root@example.org"},
+	}
+	for i := range hosts {
+		if err := db.Create(&hosts[i]).Error; err != nil {
+			t.Fatalf("create host: %v", err)
+		}
+	}
+	if err := db.Exec("DELETE FROM migrations WHERE id = ?", "39").Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if err := DBInit(db, "", "test", false); err != nil {
+		t.Fatalf("%v", err)
+	}
+
+	if !migrator.HasConstraint(&dbmodels.Host{}, "Hop") {
+		t.Errorf("foreign key of the hops not created by migration 39")
+	}
+	hopIDs := map[string]uint{}
+	var after []dbmodels.Host
+	if err := db.Find(&after).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	for _, host := range after {
+		hopIDs[host.Name] = host.HopID
+	}
+	if hopIDs["through-hop"] != hop.ID || hopIDs["hop-not-found"] != 0 || hopIDs["direct"] != 0 {
+		t.Errorf("hops after migration 39: %v", hopIDs)
+	}
+	// the table recreated by SQLite applied no ON DELETE
+	if n := db.Model(&group).Association("Hosts").Count(); n != 1 {
+		t.Errorf("%d host in the group after migration 39", n)
+	}
+
+	// deleting a host removes it as hop of the others
+	if err := db.Unscoped().Delete(&hop).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	var throughHop dbmodels.Host
+	if err := db.Where("name = ?", "through-hop").First(&throughHop).Error; err != nil {
+		t.Fatalf("%v", err)
+	}
+	if throughHop.HopID != 0 {
+		t.Errorf("hop id %d left after the deletion of the hop", throughHop.HopID)
+	}
+}
