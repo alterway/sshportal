@@ -26,11 +26,17 @@ type serverConfig struct {
 	dbDriver, dbURL          string
 	logsLocation             string
 	bindAddr                 string
-	debug, demo              bool
+	nodeName                 string
 	idleTimeout              time.Duration
 	aclCheckCmd              string
+	inviteDisabled           bool
+	authMaxFailures          int
+	authBanDuration          time.Duration
+	accessCheckInterval      time.Duration
 	sessionRetentionDuration time.Duration
 	sessionCleanupInterval   time.Duration
+	sessionCleanupBatchSize  int
+	sessionCleanupBatchPause time.Duration
 }
 
 func parseServerConfig(c *cli.Command) (*serverConfig, error) {
@@ -39,18 +45,40 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 		dbDriver:                 c.String("db-driver"),
 		dbURL:                    c.String("db-conn"),
 		bindAddr:                 c.String("bind-address"),
-		debug:                    c.Bool("debug"),
-		demo:                     c.Bool("demo"),
+		nodeName:                 c.String("node-name"),
 		logsLocation:             c.String("logs-location"),
 		idleTimeout:              c.Duration("idle-timeout"),
 		aclCheckCmd:              c.String("acl-check-cmd"),
+		inviteDisabled:           c.Bool("disable-invite"),
+		authMaxFailures:          c.Int("auth-max-failures"),
+		authBanDuration:          c.Duration("auth-ban-duration"),
+		accessCheckInterval:      c.Duration("access-check-interval"),
 		sessionRetentionDuration: c.Duration("session-retention-duration"),
 		sessionCleanupInterval:   c.Duration("session-cleanup-interval"),
+		sessionCleanupBatchSize:  c.Int("session-cleanup-batch-size"),
+		sessionCleanupBatchPause: c.Duration("session-cleanup-batch-pause"),
+	}
+	if file := c.String("aes-key-file"); file != "" {
+		if ret.aesKey != "" {
+			return nil, fmt.Errorf("--aes-key and --aes-key-file are mutually exclusive")
+		}
+		key, err := readAESKeyFile(file)
+		if err != nil {
+			return nil, err
+		}
+		ret.aesKey = key
 	}
 	switch len(ret.aesKey) {
 	case 0, 16, 24, 32:
 	default:
 		return nil, fmt.Errorf("invalid aes key size, should be 16 or 24, 32")
+	}
+	if ret.nodeName == "" {
+		hostname, err := os.Hostname()
+		if err != nil {
+			return nil, fmt.Errorf("can't get the hostname, set --node-name: %w", err)
+		}
+		ret.nodeName = hostname
 	}
 	return ret, nil
 }
@@ -86,6 +114,17 @@ func dbConnect(c *serverConfig, config gorm.Option) (*gorm.DB, error) {
 }
 
 func server(c *serverConfig) (err error) {
+	// the files created (database, session recordings) are not readable by
+	// the other users
+	restrictUmask()
+	if c.aesKey == "" {
+		log.Printf("warning: no --aes-key: the private keys are stored in clear in the database")
+	}
+	warnOpenPermissions(c.logsLocation, "session recordings directory")
+	if c.dbDriver == "sqlite3" {
+		defer warnOpenPermissions(sqlitePath(c.dbURL), "SQLite database")
+	}
+
 	// configure db logging
 
 	db, _ := dbConnect(c, &gorm.Config{
@@ -105,12 +144,27 @@ func server(c *serverConfig) (err error) {
 		return err
 	}
 
-	if err = bastion.DBInit(db, c.aesKey); err != nil {
+	if err = bastion.DBInit(db, c.aesKey, c.nodeName, c.inviteDisabled); err != nil {
 		return err
 	}
 
+	// registration of this instance in the nodes table, and its heartbeat
+	if err = bastion.StartNode(db, bastion.NodeInfo{
+		Name:     c.nodeName,
+		Version:  GitTag,
+		GitSha:   GitSha,
+		BindAddr: c.bindAddr,
+	}); err != nil {
+		return fmt.Errorf("node registration: %w", err)
+	}
+
 	// periodic cleanup of closed sessions older than the configured retention duration
-	bastion.StartSessionCleanupJob(db, c.sessionCleanupInterval, c.sessionRetentionDuration)
+	bastion.StartSessionCleanupJob(db, bastion.SessionCleanupConfig{
+		Interval:   c.sessionCleanupInterval,
+		Retention:  c.sessionRetentionDuration,
+		BatchSize:  c.sessionCleanupBatchSize,
+		BatchPause: c.sessionCleanupBatchPause,
+	})
 
 	// create TCP listening socket
 	ln, err := net.Listen("tcp", c.bindAddr)
@@ -149,10 +203,24 @@ func server(c *serverConfig) (err error) {
 		srv.MaxTimeout = math.MaxInt64
 	}
 
+	authConfig := bastion.AuthConfig{
+		LogsLocation:   c.logsLocation,
+		ACLCheckCmd:    c.aclCheckCmd,
+		AESKey:         c.aesKey,
+		DBDriver:       c.dbDriver,
+		DBURL:          c.dbURL,
+		BindAddr:       c.bindAddr,
+		NodeName:       c.nodeName,
+		InviteDisabled: c.inviteDisabled,
+		Limiter:        bastion.NewAuthLimiter(c.authMaxFailures, c.authBanDuration),
+
+		AccessCheckInterval: c.accessCheckInterval,
+	}
 	for _, opt := range []gliderssh.Option{
 		// custom PublicKeyAuth handler
-		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.demo)),
-		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, c.logsLocation, c.aclCheckCmd, c.aesKey, c.dbDriver, c.dbURL, c.bindAddr, c.demo)),
+		gliderssh.PublicKeyAuth(bastion.PublicKeyAuthHandler(db, authConfig)),
+		gliderssh.PasswordAuth(bastion.PasswordAuthHandler(db, authConfig)),
+		gliderssh.WrapConn(bastion.RefuseBannedConns(authConfig.Limiter)),
 		// retrieve sshportal SSH private key from database
 		bastion.PrivateKeyFromDB(db, c.aesKey),
 	} {

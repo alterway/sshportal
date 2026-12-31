@@ -24,8 +24,7 @@ type Config struct {
 	Settings   []*Setting   `json:"settings"`
 	Events     []*Event     `json:"events"`
 	Sessions   []*Session   `json:"sessions"`
-	// FIXME: add latest migration
-	Date time.Time `json:"date"`
+	Date       time.Time    `json:"date"`
 }
 
 type Setting struct {
@@ -36,7 +35,6 @@ type Setting struct {
 
 // SSHKey defines a ssh client key (used by sshportal to connect to remote hosts)
 type SSHKey struct {
-	// FIXME: use uuid for ID
 	gorm.Model
 	Name        string  `valid:"required,length(1|255),unix_user" gorm:"index:uix_keys_name,unique"`
 	Type        string  `valid:"required"`
@@ -49,12 +47,11 @@ type SSHKey struct {
 }
 
 type Host struct {
-	// FIXME: use uuid for ID
 	gorm.Model
 	Name     string       `gorm:"index:uix_hosts_name,unique;type:varchar(255)" valid:"required,length(1|255)"`
-	Addr     string       `valid:"optional"` // FIXME: to be removed in a future version in favor of URL
-	User     string       `valid:"optional"` // FIXME: to be removed in a future version in favor of URL
-	Password string       `valid:"optional"` // FIXME: to be removed in a future version in favor of URL
+	Addr     string       `valid:"optional"` // legacy, replaced by URL
+	User     string       `valid:"optional"` // legacy, replaced by URL
+	Password string       `valid:"optional"` // legacy, no longer used: password authentication was removed (emptied by migration 37, see RemovePassword)
 	URL      string       `valid:"optional"`
 	SSHKey   *SSHKey      `gorm:"ForeignKey:SSHKeyID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"` // SSHKey used to connect by the client
 	SSHKeyID uint         `gorm:"index;default:NULL"`
@@ -83,7 +80,6 @@ type UserRole struct {
 }
 
 type User struct {
-	// FIXME: use uuid for ID
 	gorm.Model
 	Roles       []*UserRole  `gorm:"many2many:user_user_roles;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 	Email       string       `valid:"required,email"`
@@ -91,7 +87,7 @@ type User struct {
 	Keys        []*UserKey   `gorm:"ForeignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 	Groups      []*UserGroup `gorm:"many2many:user_user_groups;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 	Comment     string       `valid:"optional"`
-	InviteToken string       `valid:"optional,length(10|60)"`
+	InviteToken string       `valid:"optional,length(10|80)"` // stored hashed (sha256:<hex>) since migration 38
 }
 
 type UserGroup struct {
@@ -122,16 +118,71 @@ type ACL struct {
 	Expiration  *time.Time
 }
 
+// Session indexes: the sessions table grows with every connection, so that
+// the queries on it must not scan it (startup closing of the active sessions,
+// cleanup of the closed ones, listing by date); created by migration 34 on
+// existing databases (unless already there, so that they can be created
+// beforehand without locking a big table, see SessionIndexes).
 type Session struct {
-	gorm.Model
-	StoppedAt *time.Time `sql:"index" valid:"optional"`
-	Status    string     `valid:"required"`
-	User      *User      `gorm:"ForeignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
-	Host      *Host      `gorm:"ForeignKey:HostID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
-	UserID    uint       `valid:"optional" gorm:"default:NULL"`
-	HostID    uint       `valid:"optional" gorm:"default:NULL"`
-	ErrMsg    string     `valid:"optional"`
-	Comment   string     `valid:"optional"`
+	// gorm.Model's fields, to index CreatedAt
+	ID        uint           `gorm:"primarykey"`
+	CreatedAt time.Time      `gorm:"index"`
+	UpdatedAt time.Time      ``
+	DeletedAt gorm.DeletedAt `gorm:"index"`
+	StoppedAt *time.Time     `gorm:"index;index:idx_sessions_status_stopped_at,priority:2" valid:"optional"`
+	// size: the varchar(255) of the databases created by gorm v1 (an indexed
+	// string without size would be a varchar(191) with MySQL)
+	Status  string `gorm:"size:255;index:idx_sessions_status_stopped_at,priority:1" valid:"required"`
+	User    *User  `gorm:"ForeignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
+	Host    *Host  `gorm:"ForeignKey:HostID;constraint:OnUpdate:CASCADE,OnDelete:SET NULL;"`
+	UserID  uint   `valid:"optional" gorm:"default:NULL"`
+	HostID  uint   `valid:"optional" gorm:"default:NULL"`
+	ErrMsg  string `valid:"optional"`
+	Comment string `valid:"optional"`
+	// Node is the name of the sshportal instance which handles the session
+	// (several instances can share the database), and ClientAddr the address
+	// of the client; both added by migration 35, empty on the older sessions.
+	// Not indexed: the startup closing of the node's active sessions goes
+	// through idx_sessions_status_stopped_at.
+	Node       string `gorm:"size:255" valid:"optional"`
+	ClientAddr string `gorm:"size:255" valid:"optional"`
+}
+
+// Node is an sshportal instance using the database (several instances can
+// share it): registered at its startup, LastSeenAt updated periodically by its
+// heartbeat (an instance not seen for a while is stopped); created by
+// migration 36.
+type Node struct {
+	ID        uint `gorm:"primarykey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	// the --node-name of the instance
+	Name    string `gorm:"size:255;uniqueIndex:uix_nodes_name" valid:"required"`
+	Version string `gorm:"size:255" valid:"optional"`
+	GitSha  string `gorm:"size:255" valid:"optional"`
+	// last database migration known by the instance
+	Migration  string    `gorm:"size:255" valid:"optional"`
+	BindAddr   string    `gorm:"size:255" valid:"optional"`
+	StartedAt  time.Time `valid:"optional"`
+	LastSeenAt time.Time `gorm:"index" valid:"optional"`
+}
+
+// FullVersion is the version and git commit of the node, compared between
+// the nodes (a local build has no version).
+func (n Node) FullVersion() string {
+	return fmt.Sprintf("%s (%s)", n.Version, n.GitSha)
+}
+
+// SessionNewColumns are the columns of the sessions table added by migration
+// 35 (see Session).
+var SessionNewColumns = []string{"Node", "ClientAddr"}
+
+// SessionIndexes are the indexes of the sessions table, by name (see Session).
+var SessionIndexes = []string{
+	"idx_sessions_created_at",
+	"idx_sessions_deleted_at",
+	"idx_sessions_stopped_at",
+	"idx_sessions_status_stopped_at",
 }
 
 type Event struct {
@@ -195,9 +246,6 @@ func (host *Host) String() string {
 	if host.URL != "" {
 		return host.URL
 	} else if host.Addr != "" { // to be removed in a future version in favor of URL
-		if host.Password != "" {
-			return fmt.Sprintf("ssh://%s:%s@%s", host.User, strings.Repeat("*", 4), host.Addr)
-		}
 		return fmt.Sprintf("ssh://%s@%s", host.User, host.Addr)
 	}
 	return ""
@@ -240,20 +288,28 @@ func (host *Host) Username() string {
 	}
 	return "root"
 }
-func (host *Host) Passwd() string {
+
+// RemovePassword removes the password of the host, from the legacy Password
+// field and from the URL (ssh://user:password@host), since sshportal only
+// connects to the hosts with a key. It returns whether the host had one; an
+// unparsable URL is left unchanged.
+func (host *Host) RemovePassword() bool {
+	changed := false
+	if host.Password != "" {
+		host.Password = ""
+		changed = true
+	}
 	if host.URL != "" {
 		u, err := url.Parse(host.URL)
-		if err != nil {
-			return ""
+		if err == nil && u.User != nil {
+			if _, set := u.User.Password(); set {
+				u.User = url.User(u.User.Username())
+				host.URL = u.String()
+				changed = true
+			}
 		}
-		if u.User != nil {
-			password, _ := u.User.Password()
-			return password
-		}
-	} else if host.Password != "" { // to be removed in a future version in favor of URL
-		return host.Password
 	}
-	return ""
+	return changed
 }
 func (host *Host) Port() uint64 {
 	var portString string
@@ -291,7 +347,6 @@ func HostByName(db *gorm.DB, name string) (*Host, error) {
 	var host Host
 	db.Preload("SSHKey").Where("name = ?", name).Find(&host)
 	if host.Name == "" {
-		// FIXME: add available hosts
 		return nil, fmt.Errorf("no such target: %q", name)
 	}
 	return &host, nil
@@ -310,11 +365,8 @@ func (host *Host) ClientConfig(hk ssh.HostKeyCallback) (*ssh.ClientConfig, error
 		}
 		config.Auth = append(config.Auth, ssh.PublicKeys(signer))
 	}
-	if host.Passwd() != "" {
-		config.Auth = append(config.Auth, ssh.Password(host.Passwd()))
-	}
 	if len(config.Auth) == 0 {
-		return nil, fmt.Errorf("no valid authentication method for host %q", host.Name)
+		return nil, fmt.Errorf("no key set for host %q (password authentication is not supported)", host.Name)
 	}
 	return &config, nil
 }

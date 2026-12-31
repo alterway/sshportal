@@ -11,16 +11,45 @@ import (
 	"time"
 
 	"github.com/alterway/sshportal/pkg/dbmodels"
+	"gorm.io/gorm"
 )
 
 // ACLHookTimeout is timeout for external ACL hook execution
 const ACLHookTimeout = 2 * time.Second
 
-type byWeight []*dbmodels.ACL
+// errACLHostPattern is returned by the shell when a host pattern is given to
+// an ACL: they are not implemented, an ACL only applies to its host groups.
+var errACLHostPattern = fmt.Errorf("host patterns are not implemented yet: an ACL only applies to its host groups")
 
-func (a byWeight) Len() int           { return len(a) }
-func (a byWeight) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
-func (a byWeight) Less(i, j int) bool { return a[i].Weight < a[j].Weight }
+// warnACLHostPatterns warns about the ACLs having a host pattern (set by an
+// older version), which has no effect.
+func warnACLHostPatterns(db *gorm.DB) {
+	var ids []uint
+	if err := db.Model(&dbmodels.ACL{}).Where("host_pattern <> ''").Pluck("id", &ids).Error; err != nil {
+		log.Printf("warning: can't check the host patterns of the ACLs: %v", err)
+		return
+	}
+	if len(ids) > 0 {
+		log.Printf("warning: host patterns are not implemented yet, those of the ACLs %v have no effect (they only apply to their host groups); remove them with `acl update --unset-pattern`", ids)
+	}
+}
+
+// sortACLs sorts the ACLs by decision order: the smallest weight first; at
+// equal weight, deny before allow, so that a deny is always enforced; then
+// by ID, so that the order never depends on the map they come from.
+func sortACLs(acls []*dbmodels.ACL) {
+	sort.Slice(acls, func(i, j int) bool {
+		a, b := acls[i], acls[j]
+		if a.Weight != b.Weight {
+			return a.Weight < b.Weight
+		}
+		aDeny, bDeny := a.Action == string(dbmodels.ACLActionDeny), b.Action == string(dbmodels.ACLActionDeny)
+		if aDeny != bDeny {
+			return aDeny
+		}
+		return a.ID < b.ID
+	})
+}
 
 func checkACLs(user dbmodels.User, host dbmodels.Host, aclCheckCmd string) string {
 	currentTime := time.Now()
@@ -41,7 +70,8 @@ func checkACLs(user dbmodels.User, host dbmodels.Host, aclCheckCmd string) strin
 			}
 		}
 	}
-	// FIXME: add ACLs that match host pattern
+	// host patterns (ACL.HostPattern) are not implemented: refused by the
+	// shell, and warned about at startup (see warnACLHostPatterns)
 
 	// if no shared ACL then execute ACLs hook if it exists and return its result
 	if len(aclMap) == 0 {
@@ -57,7 +87,7 @@ func checkACLs(user dbmodels.User, host dbmodels.Host, aclCheckCmd string) strin
 	for _, acl := range aclMap {
 		acls = append(acls, acl)
 	}
-	sort.Sort(byWeight(acls))
+	sortACLs(acls)
 
 	action, err := checkACLsHook(aclCheckCmd, acls[0].Action, user, host)
 	if err != nil {

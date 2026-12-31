@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alterway/sshportal/pkg/crypto"
@@ -32,9 +33,17 @@ type authContext struct {
 	aesKey          string
 	dbDriver, dbURL string
 	bindAddr        string
-	demo, debug     bool
-	authMethod      string
-	authSuccess     bool
+	nodeName        string
+	inviteDisabled  bool
+	// inviteKey is the key of a client authenticated with an invitation,
+	// linked to its user by linkInvite once the session is opened
+	inviteKey   gliderssh.PublicKey
+	limiter     *AuthLimiter
+	authMethod  string
+	authSuccess bool
+	// accessCheckInterval: period of the checks of the access of the open
+	// sessions to the hosts (0: no check)
+	accessCheckInterval time.Duration
 }
 
 type userType string
@@ -104,6 +113,9 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 			return
 		}
 	}
+	// authenticated (the signature of the key was checked): forget the
+	// failures of the address (keys of an agent tried before the right one)
+	actx.limiter.Success(remoteIP(conn.RemoteAddr()))
 
 	switch actx.userType() {
 	case userTypeBastion:
@@ -124,7 +136,11 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 		case dbmodels.BastionSchemeSSH:
 			sessionConfigs := make([]sessionConfig, 0)
 			currentHost := host
+			visited := map[uint]bool{}
+			var hostIDs []uint // the host and its hops, checked again while the session is open
 			for currentHost != nil {
+				visited[currentHost.ID] = true
+				hostIDs = append(hostIDs, currentHost.ID)
 				clientConfig, err2 := bastionClientConfig(ctx, currentHost)
 				if err2 != nil {
 					ch, _, err3 := newChan.Accept()
@@ -142,23 +158,33 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 					LogsLocation: actx.logsLocation,
 					LoggingMode:  currentHost.Logging,
 				}}, sessionConfigs...)
-				if currentHost.HopID != 0 {
-					var newHost dbmodels.Host
-					if err := actx.db.Model(currentHost).Association("Hop").Find(&newHost); err != nil {
-						log.Printf("Error: %v", err)
+				if currentHost.HopID == 0 {
+					currentHost = nil
+					continue
+				}
+				// a hop that cannot be found (or a loop of hops) refuses the
+				// connection: going on directly to the host would bypass the
+				// bastion the hop stands for
+				hop, err2 := hopOf(actx.db, currentHost, visited)
+				if err2 != nil {
+					log.Printf("Error: connection refused: sshUser=%q remote=%q host=%q: %v", conn.User(), conn.RemoteAddr(), host.Name, err2)
+					ch, _, err3 := newChan.Accept()
+					if err3 != nil {
 						return
 					}
-					hostname := newHost.Name
-					currentHost, _ = dbmodels.HostByName(actx.db, hostname)
-				} else {
-					currentHost = nil
+					fmt.Fprintf(ch, "error: %v\n", err2)
+					_ = ch.Close()
+					return
 				}
+				currentHost = hop
 			}
 
 			sess := dbmodels.Session{
-				UserID: actx.user.ID,
-				HostID: host.ID,
-				Status: string(dbmodels.SessionStatusActive),
+				UserID:     actx.user.ID,
+				HostID:     host.ID,
+				Status:     string(dbmodels.SessionStatusActive),
+				Node:       actx.nodeName,
+				ClientAddr: conn.RemoteAddr().String(),
 			}
 			if err = actx.db.Create(&sess).Error; err != nil {
 				ch, _, err2 := newChan.Accept()
@@ -170,7 +196,35 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 				return
 			}
 			go func() {
-				err = multiChannelHandler(conn, newChan, ctx, sessionConfigs, sess.ID)
+				// the access is checked again while the session is open: a
+				// user or key removed, or ACLs no longer allowing the host
+				// (expired, changed, user or host out of the groups), close
+				// the connection
+				stop := make(chan struct{})
+				var (
+					revokedMu sync.Mutex
+					revoked   error
+				)
+				if actx.accessCheckInterval > 0 {
+					userID, keyID := actx.user.ID, actx.userKey.ID
+					go watchAccess(actx.accessCheckInterval, stop,
+						func() error { return checkAccess(actx.db, actx.aclCheckCmd, userID, keyID, hostIDs) },
+						func(reason error) {
+							log.Printf("Session %v closed: sshUser=%q remote=%q host=%q: %v", sess.ID, conn.User(), conn.RemoteAddr(), host.Name, reason)
+							revokedMu.Lock()
+							revoked = reason
+							revokedMu.Unlock()
+							_ = conn.Close()
+						})
+				}
+
+				err := multiChannelHandler(conn, newChan, ctx, sessionConfigs, sess.ID)
+				close(stop)
+				revokedMu.Lock()
+				if revoked != nil {
+					err = revoked
+				}
+				revokedMu.Unlock()
 				if err != nil {
 					log.Printf("Error on session %v: %v", sess.ID, err)
 				}
@@ -200,12 +254,26 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 	}
 }
 
+// hopOf returns the hop of host (host.HopID != 0), with its SSH key. visited
+// holds the IDs of the hosts already in the chain: a hop among them is a loop.
+func hopOf(db *gorm.DB, host *dbmodels.Host, visited map[uint]bool) (*dbmodels.Host, error) {
+	if visited[host.HopID] {
+		return nil, fmt.Errorf("loop in the hops of host %q (hop id %d)", host.Name, host.HopID)
+	}
+	var hop dbmodels.Host
+	res := db.Preload("SSHKey").Where("id = ?", host.HopID).Limit(1).Find(&hop)
+	if res.Error != nil {
+		return nil, fmt.Errorf("hop of host %q: %w", host.Name, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return nil, fmt.Errorf("hop of host %q not found (hop id %d)", host.Name, host.HopID)
+	}
+	return &hop, nil
+}
+
 func bastionClientConfig(ctx gliderssh.Context, host *dbmodels.Host) (*ssh.ClientConfig, error) {
 	actx := ctx.Value(authContextKey).(*authContext)
 
-	if err := crypto.DecryptField(actx.aesKey, &host.Password); err != nil {
-		return nil, err
-	}
 	if host.SSHKey != nil {
 		if err := crypto.DecryptField(actx.aesKey, &host.SSHKey.PrivKey); err != nil {
 			return nil, err
@@ -217,24 +285,12 @@ func bastionClientConfig(ctx gliderssh.Context, host *dbmodels.Host) (*ssh.Clien
 		return nil, err
 	}
 
-	var tmpUser dbmodels.User
-	if err = actx.db.Preload("Groups").Preload("Groups.ACLs").Where("id = ?", actx.user.ID).First(&tmpUser).Error; err != nil {
+	allowed, err := aclAllows(actx.db, actx.aclCheckCmd, actx.user.ID, host.ID)
+	if err != nil {
 		return nil, err
 	}
-
-	var tmpHost dbmodels.Host
-	if err = actx.db.Preload("Groups").Preload("Groups.ACLs").Where("id = ?", host.ID).First(&tmpHost).Error; err != nil {
-		return nil, err
-	}
-
-	action := checkACLs(tmpUser, tmpHost, actx.aclCheckCmd)
-	switch action {
-	case string(dbmodels.ACLActionAllow):
-		// do nothing
-	case string(dbmodels.ACLActionDeny):
+	if !allowed {
 		return nil, fmt.Errorf("you don't have permission to that host")
-	default:
-		return nil, fmt.Errorf("invalid ACL action: %q", action)
 	}
 	return clientConfig, nil
 }
@@ -249,6 +305,15 @@ func ShellHandler(s gliderssh.Session, version, gitSha, gitTag string) {
 		fmt.Fprintf(s, "error: %v\n", actx.err)
 		_ = s.Exit(1)
 		return
+	}
+
+	if actx.userType() == userTypeInvite {
+		if err := linkInvite(actx); err != nil {
+			fmt.Fprintf(s, "error: %v\n", err)
+			_ = s.Exit(1)
+			return
+		}
+		actx.message = fmt.Sprintf("Welcome %s!\n\nYour key is now associated with the user %q.\n", actx.user.Name, actx.user.Email)
 	}
 
 	if actx.message != "" {
@@ -272,22 +337,80 @@ func ShellHandler(s gliderssh.Session, version, gitSha, gitTag string) {
 	panic("should not happen")
 }
 
-func PasswordAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr string, demo bool) gliderssh.PasswordHandler {
-	return func(ctx gliderssh.Context, pass string) bool {
-		actx := &authContext{
-			db:            db,
-			inputUsername: ctx.User(),
-			logsLocation:  logsLocation,
-			aclCheckCmd:   aclCheckCmd,
-			aesKey:        aesKey,
-			dbDriver:      dbDriver,
-			dbURL:         dbURL,
-			bindAddr:      bindAddr,
-			demo:          demo,
-			authMethod:    "password",
+// AuthConfig holds the server settings used by the authentication handlers
+// and the sessions.
+type AuthConfig struct {
+	LogsLocation   string
+	ACLCheckCmd    string
+	AESKey         string
+	DBDriver       string
+	DBURL          string
+	BindAddr       string
+	NodeName       string
+	InviteDisabled bool
+	// Limiter bans the addresses with too many authentication failures
+	// (nil: no limit).
+	Limiter *AuthLimiter
+	// AccessCheckInterval: period of the checks of the access of the open
+	// sessions to the hosts (0: no check)
+	AccessCheckInterval time.Duration
+}
+
+func newAuthContext(db *gorm.DB, cfg AuthConfig, ctx gliderssh.Context, authMethod string) *authContext {
+	actx := &authContext{
+		db:             db,
+		inputUsername:  ctx.User(),
+		logsLocation:   cfg.LogsLocation,
+		aclCheckCmd:    cfg.ACLCheckCmd,
+		aesKey:         cfg.AESKey,
+		dbDriver:       cfg.DBDriver,
+		dbURL:          cfg.DBURL,
+		bindAddr:       cfg.BindAddr,
+		nodeName:       cfg.NodeName,
+		inviteDisabled: cfg.InviteDisabled,
+		limiter:        cfg.Limiter,
+		authMethod:     authMethod,
+
+		accessCheckInterval: cfg.AccessCheckInterval,
+	}
+	ctx.SetValue(authContextKey, actx)
+	return actx
+}
+
+// errAuthRejected is returned to the SSH library for a rejected key: the
+// client then tries its next key, and sees "Permission denied" at the end.
+var errAuthRejected = fmt.Errorf("authentication rejected")
+
+// authFailed logs a rejected authentication, in a format usable by fail2ban,
+// and counts it for the ban of the address.
+func authFailed(cfg AuthConfig, ctx gliderssh.Context, reason string) {
+	ip := remoteIP(ctx.RemoteAddr())
+	log.Printf("Auth failed: sshUser=%q remote=%q reason=%q", ctx.User(), ip, reason)
+	cfg.Limiter.Failure(ip)
+}
+
+// RefuseBannedConns closes at once the connections of the banned addresses.
+func RefuseBannedConns(limiter *AuthLimiter) gliderssh.ConnCallback {
+	return func(ctx gliderssh.Context, conn net.Conn) net.Conn {
+		if limiter.Banned(remoteIP(conn.RemoteAddr())) {
+			return nil
 		}
+		return conn
+	}
+}
+
+// PasswordAuthHandler only accepts the healthcheck user: password
+// authentication is refused to everyone else.
+func PasswordAuthHandler(db *gorm.DB, cfg AuthConfig) gliderssh.PasswordHandler {
+	return func(ctx gliderssh.Context, pass string) bool {
+		if cfg.Limiter.Banned(remoteIP(ctx.RemoteAddr())) {
+			return false
+		}
+		actx := newAuthContext(db, cfg, ctx, "password")
 		actx.authSuccess = actx.userType() == userTypeHealthcheck
-		ctx.SetValue(authContextKey, actx)
+		if !actx.authSuccess {
+			authFailed(cfg, ctx, "password authentication refused")
+		}
 		return actx.authSuccess
 	}
 }
@@ -313,83 +436,115 @@ func PrivateKeyFromDB(db *gorm.DB, aesKey string) func(*gliderssh.Server) error 
 	}
 }
 
-func PublicKeyAuthHandler(db *gorm.DB, logsLocation, aclCheckCmd, aesKey, dbDriver, dbURL, bindAddr string, demo bool) gliderssh.PublicKeyHandler {
+// PublicKeyAuthHandler accepts the keys of the users, and a key not yet known
+// with a valid invitation (invite:<token>). Every other key is rejected, so
+// that the client tries its next one and no session is opened without a known
+// key; the failures are counted by cfg.Limiter.
+//
+// The SSH library also calls it for the keys a client only offers, before any
+// signature: it must not change anything. The invitation is consumed, and the
+// key linked, once the client is authenticated (see linkInvite), and a
+// successful login resets the failures of its address when it opens a channel.
+func PublicKeyAuthHandler(db *gorm.DB, cfg AuthConfig) gliderssh.PublicKeyHandler {
 	return func(ctx gliderssh.Context, key gliderssh.PublicKey) error {
-		actx := &authContext{
-			db:            db,
-			inputUsername: ctx.User(),
-			logsLocation:  logsLocation,
-			aclCheckCmd:   aclCheckCmd,
-			aesKey:        aesKey,
-			dbDriver:      dbDriver,
-			dbURL:         dbURL,
-			bindAddr:      bindAddr,
-			demo:          demo,
-			authMethod:    "pubkey",
-			authSuccess:   true,
+		if cfg.Limiter.Banned(remoteIP(ctx.RemoteAddr())) {
+			return errAuthRejected
 		}
-		ctx.SetValue(authContextKey, actx)
+		actx := newAuthContext(db, cfg, ctx, "pubkey")
+
+		// the healthcheck user authenticates with a password
+		if actx.userType() == userTypeHealthcheck {
+			return errAuthRejected
+		}
 
 		// lookup user by key
-		db.Where("authorized_key = ?", string(ssh.MarshalAuthorizedKey(key))).First(&actx.userKey)
-		db.Preload("Roles").Where("id = ?", actx.userKey.UserID).First(&actx.user)
+		authorizedKey := string(ssh.MarshalAuthorizedKey(key))
+		if err := db.Where("authorized_key = ?", authorizedKey).First(&actx.userKey).Error; err == nil {
+			db.Preload("Roles").Where("id = ?", actx.userKey.UserID).First(&actx.user)
+		}
+		isInvite := strings.HasPrefix(actx.inputUsername, "invite:")
 
-		if actx.userType() == userTypeBastion {
-
-			// Cannot find host
-			host, err := dbmodels.HostByName(actx.db, actx.inputUsername)
+		if actx.user.ID == 0 {
+			if !isInvite {
+				authFailed(cfg, ctx, "unknown key")
+				return errAuthRejected
+			}
+			user, err := checkInvite(actx)
 			if err != nil {
-				actx.err = err
-				return nil
+				authFailed(cfg, ctx, err.Error())
+				return errAuthRejected
 			}
-
-			// Check permissions
-			if _, err := bastionClientConfig(ctx, host); err != nil {
-				actx.err = err
-			}
-
-			return nil
+			actx.user = user
+			actx.inviteKey = key
+		} else if actx.userType() == userTypeInvite {
+			// the key already belongs to a user: linking it to another one
+			// would make the login ambiguous
+			authFailed(cfg, ctx, fmt.Sprintf("invitation with a key already associated with user %q", actx.user.Name))
+			return errAuthRejected
 		}
 
-		if actx.userKey.UserID > 0 && actx.userType() == userTypeShell {
-			return nil
-		}
-
-		if actx.userType() == userTypeInvite {
-			inputToken := strings.Split(actx.inputUsername, ":")[1]
-
-			if len(inputToken) == 0 {
-				actx.err = fmt.Errorf("your token is empty")
-				return nil
-			}
-
-			if err := db.Where("invite_token = ?", inputToken).First(&actx.user).Error; err != nil {
-				actx.err = fmt.Errorf("your token is invalid or expired")
-				return nil
-			}
-
-			actx.userKey = dbmodels.UserKey{
-				UserID:        actx.user.ID,
-				Key:           key.Marshal(),
-				Comment:       "created by sshportal",
-				AuthorizedKey: string(ssh.MarshalAuthorizedKey(key)),
-			}
-			db.Create(&actx.userKey)
-
-			// Clear the token as it is only usable once
-			db.Model(&actx.user).Update("invite_token", "")
-
-			actx.message = fmt.Sprintf(
-				"Welcome %s!\n\nYour key is now associated with the user %q.\n",
-				actx.user.Name,
-				actx.user.Email,
-			)
-			return nil
-		}
-
-		// fallback
-		actx.err = fmt.Errorf("unknown ssh key or invalid invite token")
-		actx.user = dbmodels.User{Name: "Anonymous"}
+		// the host and the ACLs are checked when the client opens a channel
+		// (see ChannelHandler), once its signature is verified: not here,
+		// where a client only offering a key would run the ACL checks,
+		// --acl-check-cmd included, without owning the key
+		actx.authSuccess = true
 		return nil
 	}
+}
+
+// checkInvite returns the user invited with the token of the login
+// (invite:<token>), without changing anything.
+func checkInvite(actx *authContext) (dbmodels.User, error) {
+	var user dbmodels.User
+	if actx.inviteDisabled {
+		return user, fmt.Errorf("invitations disabled")
+	}
+	inputToken := strings.TrimPrefix(actx.inputUsername, "invite:")
+	if inputToken == "" {
+		return user, fmt.Errorf("empty invitation token")
+	}
+	if err := actx.db.Where("invite_token = ?", hashInviteToken(inputToken)).First(&user).Error; err != nil {
+		return user, fmt.Errorf("invalid invitation token")
+	}
+	return user, nil
+}
+
+// linkInvite links the key of an authenticated client to the user invited with
+// the token of its login, and consumes the token: only once, even when several
+// clients use it at the same time.
+func linkInvite(actx *authContext) error {
+	if actx.inviteKey == nil {
+		if actx.userKey.ID != 0 {
+			return nil // already linked by a previous session of this connection
+		}
+		return fmt.Errorf("no invitation")
+	}
+	userKey := dbmodels.UserKey{
+		UserID:        actx.user.ID,
+		Key:           actx.inviteKey.Marshal(),
+		Comment:       "created by sshportal",
+		AuthorizedKey: string(ssh.MarshalAuthorizedKey(actx.inviteKey)),
+	}
+	hashed := hashInviteToken(strings.TrimPrefix(actx.inputUsername, "invite:"))
+	err := actx.db.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&dbmodels.User{}).
+			Where("id = ? AND invite_token = ?", actx.user.ID, hashed).
+			Update("invite_token", "")
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return fmt.Errorf("your invitation is invalid or was already used")
+		}
+		if err := checkUserKeyUnused(tx, userKey); err != nil {
+			return err
+		}
+		return tx.Create(&userKey).Error
+	})
+	if err != nil {
+		return err
+	}
+	actx.userKey = userKey
+	actx.inviteKey = nil
+	return nil
 }

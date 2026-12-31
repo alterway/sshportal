@@ -46,7 +46,7 @@ ssh sshportal -l root acl ls
 # basic host create
 ssh sshportal -l root host create bob@example.org:1234
 ssh sshportal -l root host create test42
-ssh sshportal -l root host create --name=testtest --comment=test --password=test test@test.test
+ssh sshportal -l root host create --name=testtest --comment=test test@test.test
 ssh sshportal -l root host create --group=hg1 --group=hg2 hostwithgroups.org
 ssh sshportal -l root host inspect example test42 testtest hostwithgroups
 ssh sshportal -l root host update --assign-group=hg1 test42

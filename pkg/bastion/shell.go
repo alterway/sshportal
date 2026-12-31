@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"regexp"
@@ -40,6 +42,8 @@ var startTime = time.Now()
 
 const (
 	naMessage = "n/a"
+	// name of the `create` subcommand of each resource
+	cmdCreateName = "create"
 )
 
 const (
@@ -78,8 +82,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 
 	cli.OsExiter = func(c int) {}
 	cli.HelpFlag = &cli.BoolFlag{
-		Name:   "help, h",
-		Hidden: true,
+		Name:    "help",
+		Aliases: []string{"h"},
+		Hidden:  true,
 	}
 
 	app := &cli.Command{
@@ -91,10 +96,22 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 
 	dbmodels.InitValidator()
 
+	// the user is loaded again before each command (see refreshMyself): a
+	// role removed, or the user or its key removed, apply at once to an
+	// open shell. A copy, the channels of a connection sharing actx.
+	me := actx.user
 	var (
-		myself = &actx.user
+		myself = &me
 		db     = actx.db
 	)
+	refreshMyself := func() error {
+		user, err := loadConnUser(db, actx.user.ID, actx.userKey.ID)
+		if err != nil {
+			return err
+		}
+		*myself = user
+		return nil
+	}
 
 	app.Commands = []*cli.Command{
 		{
@@ -102,12 +119,12 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages ACLs",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new ACL",
 					Flags: []cli.Flag{
 						&cli.StringSliceFlag{Name: "hostgroup", Aliases: []string{"hg"}, Usage: "Assigns `HOSTGROUPS` to the acl"},
 						&cli.StringSliceFlag{Name: "usergroup", Aliases: []string{"ug"}, Usage: "Assigns `USERGROUP` to the acl"},
-						&cli.StringFlag{Name: "pattern", Usage: "Assigns a host pattern to the acl"},
+						&cli.StringFlag{Name: "pattern", Usage: "Not implemented yet (refused)", Hidden: true},
 						&cli.StringFlag{Name: FlagCommentName, Usage: FlagCommentUsage},
 						&cli.StringFlag{Name: "action", Usage: "Assigns the ACL action (allow,deny)", Value: string(dbmodels.ACLActionAllow)},
 						&cli.UintFlag{Name: "weight", Aliases: []string{"w"}, Usage: "Assigns the ACL weight (priority)"},
@@ -117,6 +134,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					Action: func(c context.Context, cmd *cli.Command) error {
 						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
 							return err
+						}
+						if cmd.IsSet("pattern") {
+							return errACLHostPattern
 						}
 
 						inception, err := parseOptionalTime(cmd.String("inception"))
@@ -129,14 +149,13 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 
 						acl := dbmodels.ACL{
-							Comment:     cmd.String(FlagCommentName),
-							HostPattern: cmd.String("pattern"),
-							UserGroups:  []*dbmodels.UserGroup{},
-							HostGroups:  []*dbmodels.HostGroup{},
-							Weight:      cmd.Uint("weight"),
-							Inception:   inception,
-							Expiration:  expiration,
-							Action:      cmd.String("action"),
+							Comment:    cmd.String(FlagCommentName),
+							UserGroups: []*dbmodels.UserGroup{},
+							HostGroups: []*dbmodels.HostGroup{},
+							Weight:     cmd.Uint("weight"),
+							Inception:  inception,
+							Expiration: expiration,
+							Action:     cmd.String("action"),
 						}
 						if acl.Action != string(dbmodels.ACLActionAllow) && acl.Action != string(dbmodels.ACLActionDeny) {
 							return fmt.Errorf("invalid action %q, allowed values: allow, deny", acl.Action)
@@ -159,8 +178,8 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if len(acl.UserGroups) == 0 {
 							return fmt.Errorf("an ACL must have at least one user group")
 						}
-						if len(acl.HostGroups) == 0 && acl.HostPattern == "" {
-							return fmt.Errorf("an ACL must have at least one host group or host pattern")
+						if len(acl.HostGroups) == 0 {
+							return fmt.Errorf("an ACL must have at least one host group")
 						}
 
 						if err := db.Create(&acl).Error; err != nil {
@@ -322,7 +341,8 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					ArgsUsage: "ACL...",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "action", Aliases: []string{"a"}, Usage: "Update action"},
-						&cli.StringFlag{Name: "pattern", Aliases: []string{"p"}, Usage: "Update host-pattern"},
+						&cli.StringFlag{Name: "pattern", Aliases: []string{"p"}, Usage: "Not implemented yet (refused)", Hidden: true},
+						&cli.BoolFlag{Name: "unset-pattern", Usage: "Remove the host pattern (host patterns are not implemented yet)"},
 						&cli.UintFlag{Name: "weight", Aliases: []string{"w"}, Usage: "Update weight"},
 						&cli.StringFlag{Name: "inception", Aliases: []string{"i"}, Usage: "Update inception date-time"},
 						&cli.BoolFlag{Name: "unset-inception", Usage: "Unset inception date-time"},
@@ -340,6 +360,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
 							return err
+						}
+						if cmd.IsSet("pattern") {
+							return errACLHostPattern
 						}
 
 						var acls []*dbmodels.ACL
@@ -360,16 +383,22 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							}
 
 							update := dbmodels.ACL{
-								Action:      cmd.String("action"),
-								HostPattern: cmd.String("pattern"),
-								Weight:      cmd.Uint("weight"),
-								Inception:   inception,
-								Expiration:  expiration,
-								Comment:     cmd.String(FlagCommentName),
+								Action:     cmd.String("action"),
+								Weight:     cmd.Uint("weight"),
+								Inception:  inception,
+								Expiration: expiration,
+								Comment:    cmd.String(FlagCommentName),
 							}
 							if err := model.Updates(update).Error; err != nil {
 								tx.Rollback()
 								return err
+							}
+
+							if cmd.Bool("unset-pattern") {
+								if err := model.Update("host_pattern", "").Error; err != nil {
+									tx.Rollback()
+									return err
+								}
 							}
 
 							if cmd.Bool("unset-inception") {
@@ -472,14 +501,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return err
 						}
 
-						if !cmd.Bool("decrypt") {
-							for _, host := range config.Hosts {
-								if err := crypto.EncryptField(actx.aesKey, &host.Password); err != nil {
-									return err
-								}
-							}
-						}
-
 						if err := dbmodels.UserKeysPreload(db).Find(&config.UserKeys).Error; err != nil {
 							return err
 						}
@@ -560,7 +581,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						// FIXME: tell the administrator to restart the server
 						// if the master host key changed
 
-						// FIXME: do everything in a transaction
 						tableNames := []string{
 							"acls",
 							"events",
@@ -589,10 +609,10 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 						for _, host := range config.Hosts {
 							host := host
-							if !cmd.Bool("decrypt") {
-								if err := crypto.EncryptField(actx.aesKey, &host.Password); err != nil {
-									return err
-								}
+							// passwords are not supported anymore: dropped
+							// from the backups made before
+							if host.RemovePassword() {
+								fmt.Fprintf(s, "warning: host %q: password removed (not supported anymore), set a key with 'host update --key'\n", host.Name)
 							}
 							if err := tx.FirstOrCreate(&host).Error; err != nil {
 								tx.Rollback()
@@ -601,6 +621,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 						for _, user := range config.Users {
 							user := user
+							// the tokens of the backups made before migration
+							// 38 are in clear
+							user.InviteToken = storedInviteToken(user.InviteToken)
 							if err := tx.FirstOrCreate(&user).Error; err != nil {
 								tx.Rollback()
 								return err
@@ -801,14 +824,13 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages hosts",
 			Commands: []*cli.Command{
 				{
-					Name:      "create",
-					ArgsUsage: "[scheme://]<user>[:<password>]@<host>[:<port>]",
+					Name:      cmdCreateName,
+					ArgsUsage: "[ssh://]<user>@<host>[:<port>]",
 					Usage:     "Creates a new host",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Aliases: []string{"n"}, Usage: "Assigns a name to the host"},
-						&cli.StringFlag{Name: "password", Aliases: []string{"p"}, Usage: "If present, sshportal will use password-based authentication"},
 						&cli.StringFlag{Name: FlagCommentName, Aliases: []string{"c"}},
-						&cli.StringFlag{Name: "key", Aliases: []string{"k"}, Usage: "`KEY` to use for authentication"},
+						&cli.StringFlag{Name: "key", Aliases: []string{"k"}, Usage: "`KEY` to use for authentication (default: \"default\")"},
 						&cli.StringFlag{Name: "hop", Aliases: []string{"o"}, Usage: "Hop to use for connecting to the server"},
 						&cli.StringFlag{Name: "logging", Aliases: []string{"l"}, Usage: "Logging mode (disabled, input, everything)"},
 						&cli.StringSliceFlag{Name: "group", Aliases: []string{"g"}, Usage: "Assigns the host to `HOSTGROUPS` (default: \"default\")"},
@@ -829,9 +851,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						host := &dbmodels.Host{
 							URL:     u.String(),
 							Comment: cmd.String(FlagCommentName),
-						}
-						if cmd.String("password") != "" {
-							host.Password = cmd.String("password")
 						}
 						matched, err := regexp.MatchString(`^([0-9]{1,3}.){3}.([0-9]{1,3})$`, host.Hostname())
 						if err != nil {
@@ -858,23 +877,23 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if cmd.String("logging") != "" {
 							host.Logging = cmd.String("logging")
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.Host{}, "host", host.Name); err != nil {
+							return err
+						}
 
 						if _, err := govalidator.ValidateStruct(host); err != nil {
 							return err
 						}
 
 						inputKey := cmd.String("key")
-						if inputKey == "" && host.Password == "" {
+						if inputKey == "" {
 							inputKey = "default"
 						}
-						if inputKey != "" {
-							var key dbmodels.SSHKey
-							if err := dbmodels.SSHKeysByIdentifiers(db, []string{inputKey}).First(&key).Error; err != nil {
-								return err
-							}
-							host.SSHKeyID = key.ID
+						var key dbmodels.SSHKey
+						if err := dbmodels.SSHKeysByIdentifiers(db, []string{inputKey}).First(&key).Error; err != nil {
+							return err
 						}
+						host.SSHKeyID = key.ID
 
 						// host group
 						inputGroups := cmd.StringSlice("group")
@@ -882,11 +901,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							inputGroups = []string{"default"}
 						}
 						if err := dbmodels.HostGroupsByIdentifiers(db, inputGroups).Find(&host.Groups).Error; err != nil {
-							return err
-						}
-
-						// encrypt
-						if err := crypto.EncryptField(actx.aesKey, &host.Password); err != nil {
 							return err
 						}
 
@@ -901,7 +915,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					Usage:     "Shows detailed information on one or more hosts",
 					ArgsUsage: "HOST...",
 					Flags: []cli.Flag{
-						&cli.BoolFlag{Name: "decrypt", Usage: "Decrypt sensitive data"},
+						&cli.BoolFlag{Name: "decrypt", Usage: "No effect (host passwords are not supported anymore), kept for compatibility", Hidden: true},
 					},
 					Action: func(c context.Context, cmd *cli.Command) error {
 						if cmd.NArg() < 1 {
@@ -920,14 +934,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						} else {
 							if err := dbmodels.HostsByIdentifiers(db.Preload("Groups"), cmd.Args().Slice()).Find(&hosts).Error; err != nil {
 								return err
-							}
-						}
-
-						if cmd.Bool("decrypt") {
-							for _, host := range hosts {
-								if err := crypto.DecryptField(actx.aesKey, &host.Password); err != nil {
-									return fmt.Errorf("failed to decrypt Password of '%s' | %v", host.Name, err)
-								}
 							}
 						}
 
@@ -1026,6 +1032,10 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 									return err
 								}
 								hop = hopHost.Name
+								if hop == "" {
+									// connections to this host are refused
+									hop = fmt.Sprintf("#%d (not found)", host.HopID)
+								}
 							} else {
 								hop = ""
 							}
@@ -1040,7 +1050,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								host.Comment,
 								hop,
 								host.Logging,
-								//FIXME: add some stats about last access time etc
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
@@ -1214,7 +1223,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages host groups",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new host group",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the host group"},
@@ -1235,7 +1244,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(hostGroup); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.HostGroup{}, "host group", hostGroup.Name); err != nil {
+							return err
+						}
 
 						if err := db.Create(&hostGroup).Error; err != nil {
 							return err
@@ -1325,7 +1336,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							Align: tw.AlignCenter,
 						})
 						for _, hostGroup := range hostGroups {
-							// FIXME: add more stats (amount of hosts, linked usergroups, ...)
 							hostsCount := db.Model(hostGroup).Association("Hosts").Count()
 							aclsCount := db.Model(hostGroup).Association("ACLs").Count()
 							if err := table.Append(
@@ -1411,14 +1421,31 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 					return err
 				}
 
-				fmt.Fprintf(s, "debug mode (server): %v\n", actx.debug)
 				hostname, _ := os.Hostname()
 				fmt.Fprintf(s, "Hostname: %s\n", hostname)
+				fmt.Fprintf(s, "Node name: %s\n", actx.nodeName)
+				dbMigration, err := databaseMigrationID(db)
+				if err != nil {
+					dbMigration = fmt.Sprintf("error: %v", err)
+				}
+				fmt.Fprintf(s, "DB migration (node/database): %s/%s\n", LastMigrationID, dbMigration)
+				if versions, err := runningNodeVersions(db, time.Now()); err != nil {
+					fmt.Fprintf(s, "Running nodes: error: %v\n", err)
+				} else {
+					fmt.Fprintf(s, "Running nodes: %d\n", countNodes(versions))
+					if warning := nodeVersionsWarning(versions); warning != "" {
+						fmt.Fprintf(s, "%sWarning: %s%s\n", FgRed, warning, Reset)
+					}
+				}
 				fmt.Fprintf(s, "CPUs: %d\n", runtime.NumCPU())
-				fmt.Fprintf(s, "Demo mode: %v\n", actx.demo)
 				fmt.Fprintf(s, "DB Driver: %s\n", actx.dbDriver)
 				fmt.Fprintf(s, "DB Conn: %s\n", actx.dbURL)
 				fmt.Fprintf(s, "Bind Address: %s\n", actx.bindAddr)
+				if actx.inviteDisabled {
+					fmt.Fprintf(s, "Invitations: disabled\n")
+				} else {
+					fmt.Fprintf(s, "Invitations: enabled\n")
+				}
 				fmt.Fprintf(s, "System Time: %v\n", time.Now().Format(time.RFC3339Nano))
 				fmt.Fprintf(s, "OS Type: %s\n", runtime.GOOS)
 				fmt.Fprintf(s, "OS Architecture: %s\n", runtime.GOARCH)
@@ -1432,11 +1459,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 				fmt.Fprintf(s, "GIT SHA: %s\n", gitSha)
 				fmt.Fprintf(s, "GIT Tag: %s\n", gitTag)
 
-				// FIXME: gormigrate version
-				// FIXME: add info about current server (network, cpu, ram, OS)
-				// FIXME: add info about current user
-				// FIXME: add active connections
-				// FIXME: stats
 				return nil
 			},
 		}, {
@@ -1444,7 +1466,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages keys",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new key",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the key"},
@@ -1493,7 +1515,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(key); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.SSHKey{}, "key", key.Name); err != nil {
+							return err
+						}
 
 						// save the key in database
 						if err := db.Create(&key).Error; err != nil {
@@ -1558,7 +1582,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(key); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
+						if err := checkNameAvailable(db, &dbmodels.SSHKey{}, "key", key.Name); err != nil {
+							return err
+						}
 
 						// save the key in database
 						if err := db.Create(&key).Error; err != nil {
@@ -1680,7 +1706,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								utils.Time(key.UpdatedAt),
 								utils.Time(key.CreatedAt),
 								key.Comment,
-								//FIXME: add some stats
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
@@ -1827,6 +1852,89 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						return enc.Encode(users)
 					},
 				}, {
+					Name:      cmdCreateName,
+					ArgsUsage: "<email>",
+					Usage:     "Creates a new user, without invitation",
+					Flags: []cli.Flag{
+						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the user (default: the part of the email before @)"},
+						&cli.StringFlag{Name: FlagCommentName, Usage: FlagCommentUsage},
+						&cli.StringSliceFlag{Name: "group", Aliases: []string{"g"}, Usage: "Names or IDs of `USERGROUPS` (default: \"default\")"},
+						&cli.StringSliceFlag{Name: "key", Aliases: []string{"k"}, Usage: "Public `KEY` of the user, in the authorized_keys format (repeatable); without key, add one later with 'userkey create'"},
+					},
+					Action: func(c context.Context, cmd *cli.Command) error {
+						if cmd.NArg() != 1 {
+							return cli.ShowSubcommandHelp(cmd)
+						}
+
+						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
+							return err
+						}
+
+						email := cmd.Args().First()
+						if !utils.ValidateEmail(email) {
+							return fmt.Errorf("invalid email")
+						}
+						name := strings.Split(email, "@")[0]
+						if cmd.String("name") != "" {
+							name = cmd.String("name")
+						}
+						user := dbmodels.User{
+							Name:    name,
+							Email:   email,
+							Comment: cmd.String(FlagCommentName),
+						}
+						if _, err := govalidator.ValidateStruct(user); err != nil {
+							return err
+						}
+						if err := checkNameAvailable(db, &dbmodels.User{}, "user", name); err != nil {
+							return err
+						}
+
+						seen := map[string]bool{}
+						for _, line := range cmd.StringSlice("key") {
+							key, err := newUserKey(line)
+							if err != nil {
+								return err
+							}
+							if seen[key.AuthorizedKey] {
+								continue
+							}
+							seen[key.AuthorizedKey] = true
+							if err := checkUserKeyUnused(db, key); err != nil {
+								return err
+							}
+							if _, err := govalidator.ValidateStruct(key); err != nil {
+								return err
+							}
+							user.Keys = append(user.Keys, &key)
+						}
+
+						inputGroups := cmd.StringSlice("group")
+						if len(inputGroups) == 0 {
+							inputGroups = []string{"default"}
+						}
+						if err := dbmodels.UserGroupsByIdentifiers(db, inputGroups).Find(&user.Groups).Error; err != nil {
+							return err
+						}
+						if len(cmd.StringSlice("group")) > 0 {
+							if err := checkUserGroupsFound(inputGroups, user.Groups); err != nil {
+								return err
+							}
+						}
+
+						// the user and its keys in a single statement (gorm
+						// creates the associations in a transaction)
+						if err := db.Create(&user).Error; err != nil {
+							return err
+						}
+						if len(user.Keys) == 0 {
+							fmt.Fprintf(s, "User %d created, without key: add one with 'userkey create %s'.\n", user.ID, user.Email)
+						} else {
+							fmt.Fprintf(s, "User %d created, with %d key(s).\n", user.ID, len(user.Keys))
+						}
+						return nil
+					},
+				}, {
 					Name:      "invite",
 					ArgsUsage: "<email>",
 					Usage:     "Invites a new user",
@@ -1844,6 +1952,10 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return err
 						}
 
+						if actx.inviteDisabled {
+							return errInviteDisabled
+						}
+
 						email := cmd.Args().First()
 						valid := utils.ValidateEmail(email)
 						if !valid {
@@ -1854,7 +1966,8 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							name = cmd.String("name")
 						}
 
-						r, err := randStringBytes(16)
+						// the token is stored hashed: only shown here
+						token, hashedToken, err := newInviteToken()
 						if err != nil {
 							return err
 						}
@@ -1862,7 +1975,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							Name:        name,
 							Email:       email,
 							Comment:     cmd.String(FlagCommentName),
-							InviteToken: r,
+							InviteToken: hashedToken,
 						}
 
 						if _, err := govalidator.ValidateStruct(user); err != nil {
@@ -1877,12 +1990,17 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if err := dbmodels.UserGroupsByIdentifiers(db, inputGroups).Find(&user.Groups).Error; err != nil {
 							return err
 						}
+						if len(cmd.StringSlice("group")) > 0 {
+							if err := checkUserGroupsFound(inputGroups, user.Groups); err != nil {
+								return err
+							}
+						}
 
 						// save the user in database
 						if err := db.Create(&user).Error; err != nil {
 							return err
 						}
-						fmt.Fprintf(s, "User %d created.\nTo associate this account with a key, use the following SSH user: 'invite:%s'.\n", user.ID, user.InviteToken)
+						fmt.Fprintf(s, "User %d created.\nTo associate this account with a key, use the following SSH user: 'invite:%s'.\n", user.ID, token)
 						return nil
 					},
 				}, {
@@ -1949,7 +2067,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							"Updated",
 							"Created",
 							"Comment",
-							"Invite Token",
+							"Invited",
 						)
 						table.Caption(tw.Caption{
 							Text:  fmt.Sprintf("Total: %s users", FormatCount(len(users), total)),
@@ -1975,7 +2093,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								utils.Time(user.UpdatedAt),
 								utils.Time(user.CreatedAt),
 								user.Comment,
-								user.InviteToken,
+								invitedLabel(user.InviteToken),
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
@@ -1995,6 +2113,14 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						}
 
 						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
+							return err
+						}
+
+						var users []dbmodels.User
+						if err := dbmodels.UsersByIdentifiers(db, cmd.Args().Slice()).Find(&users).Error; err != nil {
+							return err
+						}
+						if err := checkAdminsLeft(db, userIDs(users)); err != nil {
 							return err
 						}
 
@@ -2023,20 +2149,32 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return err
 						}
 
-						// FIXME: check if unset-admin + user == myself
+						if cmd.Bool("gen_invite") && actx.inviteDisabled {
+							return errInviteDisabled
+						}
+
 						var users []dbmodels.User
 						if err := dbmodels.UsersByIdentifiers(db, cmd.Args().Slice()).Find(&users).Error; err != nil {
 							return err
 						}
 
-						if cmd.Bool("set-admin") && cmd.Bool("unset-admin") {
-							return fmt.Errorf("cannot use --set-admin and --unset-admin altogether")
+						var unassignedRoles []dbmodels.UserRole
+						if err := dbmodels.UserRolesByIdentifiers(db, cmd.StringSlice("unassign-role")).Find(&unassignedRoles).Error; err != nil {
+							return err
+						}
+						for _, role := range unassignedRoles {
+							if role.Name == UserAdminName {
+								if err := checkAdminsLeft(db, userIDs(users)); err != nil {
+									return err
+								}
+							}
 						}
 
 						if len(users) > 1 && cmd.String("email") != "" {
 							return fmt.Errorf("cannot set --email when editing multiple users at once")
 						}
 
+						var newInvites []string
 						tx := db.Begin()
 						for _, user := range users {
 							model := tx.Model(&user)
@@ -2060,14 +2198,17 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 
 							// generate an new invite token
 							if cmd.Bool("gen_invite") {
-								inviteToken, err := randStringBytes(16)
+								token, hashedToken, err := newInviteToken()
 								if err != nil {
-									return err
-								}
-								if err := model.Update("invite_token", inviteToken).Error; err != nil {
 									tx.Rollback()
 									return err
 								}
+								if err := model.Update("invite_token", hashedToken).Error; err != nil {
+									tx.Rollback()
+									return err
+								}
+								// stored hashed: only shown here
+								newInvites = append(newInvites, fmt.Sprintf("User %q: use the following SSH user: 'invite:%s'.", user.Name, token))
 							}
 
 							// associations
@@ -2118,7 +2259,13 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 								}
 							}
 						}
-						return tx.Commit().Error
+						if err := tx.Commit().Error; err != nil {
+							return err
+						}
+						for _, line := range newInvites {
+							fmt.Fprintln(s, line)
+						}
+						return nil
 					},
 				},
 			},
@@ -2127,7 +2274,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages user groups",
 			Commands: []*cli.Command{
 				{
-					Name:  "create",
+					Name:  cmdCreateName,
 					Usage: "Creates a new user group",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "name", Usage: "Assigns a name to the user group"},
@@ -2149,8 +2296,9 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 						if _, err := govalidator.ValidateStruct(userGroup); err != nil {
 							return err
 						}
-						// FIXME: check if name already exists
-						// FIXME: add myself to the new group
+						if err := checkNameAvailable(db, &dbmodels.UserGroup{}, "user group", userGroup.Name); err != nil {
+							return err
+						}
 
 						userGroup.Users = []*dbmodels.User{myself}
 
@@ -2256,7 +2404,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							); err != nil {
 								return fmt.Errorf("can't add data to the row: %v", err)
 							}
-							// FIXME: add more stats (amount of users, linked usergroups, ...)
 						}
 						if err := table.Render(); err != nil {
 							return fmt.Errorf("table rendering failed: %v", err)
@@ -2326,7 +2473,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			Usage: "Manages userkeys",
 			Commands: []*cli.Command{
 				{
-					Name:      "create",
+					Name:      cmdCreateName,
 					ArgsUsage: "<user ID or email>",
 					Usage:     "Creates a new userkey for an existing user",
 					Flags: []cli.Flag{
@@ -2502,7 +2649,6 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							if err := table.Append(
 								fmt.Sprintf("%d", userkey.ID),
 								email,
-								// FIXME: add fingerprint
 								utils.Time(userkey.UpdatedAt),
 								utils.Time(userkey.CreatedAt),
 								userkey.Comment,
@@ -2539,6 +2685,99 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							return dbmodels.UserKeysByUserID(db, []string{fmt.Sprint(user.ID)}).Unscoped().Delete(&dbmodels.UserKey{}).Error
 						}
 						return dbmodels.UserKeysByIdentifiers(db, cmd.Args().Slice()).Unscoped().Delete(&dbmodels.UserKey{}).Error
+					},
+				},
+			},
+		}, {
+			Name:  "node",
+			Usage: "Manages the sshportal instances sharing the database",
+			Commands: []*cli.Command{
+				{
+					Name:  "ls",
+					Usage: "Lists the instances, warning if the running ones don't have the same version",
+					Flags: []cli.Flag{
+						&cli.BoolFlag{Name: FlagQuietName, Aliases: []string{"q"}, Usage: "Only display names"},
+					},
+					Action: func(c context.Context, cmd *cli.Command) error {
+						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
+							return err
+						}
+
+						var nodes []dbmodels.Node
+						if err := db.Order("name").Find(&nodes).Error; err != nil {
+							return err
+						}
+
+						if cmd.Bool(FlagQuietName) {
+							for _, node := range nodes {
+								fmt.Fprintln(s, node.Name)
+							}
+							return nil
+						}
+
+						now := time.Now()
+						table := tablewriter.NewTable(s,
+							tablewriter.WithRendition(tw.Rendition{
+								Symbols: tw.NewSymbols(tw.StyleRounded),
+							}),
+						)
+						table.Header(
+							"Name",
+							"State",
+							"Version",
+							"Git SHA",
+							"Migration",
+							"Bind",
+							"Started",
+							"Last seen",
+						)
+						versions := map[string][]string{}
+						for _, node := range nodes {
+							state := "stopped"
+							if nodeAlive(node, now) {
+								state = "running"
+								versions[node.FullVersion()] = append(versions[node.FullVersion()], node.Name)
+							}
+							if err := table.Append(
+								node.Name,
+								state,
+								node.Version,
+								node.GitSha,
+								node.Migration,
+								node.BindAddr,
+								utils.Time(node.StartedAt),
+								utils.RelTime(node.LastSeenAt, now, "ago", ""),
+							); err != nil {
+								return fmt.Errorf("can't add data to the row: %v", err)
+							}
+						}
+						caption := fmt.Sprintf("Total: %d nodes, %d running", len(nodes), countNodes(versions))
+						table.Caption(tw.Caption{
+							Text:  caption,
+							Spot:  tw.SpotBottomCenter,
+							Align: tw.AlignCenter,
+						})
+						if err := table.Render(); err != nil {
+							return fmt.Errorf("table rendering failed: %v", err)
+						}
+						if warning := nodeVersionsWarning(versions); warning != "" {
+							fmt.Fprintf(s, "%sWarning: %s%s\n", FgRed, warning, Reset)
+						}
+						return nil
+					},
+				}, {
+					Name:      "rm",
+					Usage:     "Removes one or more stopped instances (a running one would register again)",
+					ArgsUsage: "NODE...",
+					Action: func(c context.Context, cmd *cli.Command) error {
+						if cmd.NArg() < 1 {
+							return cli.ShowSubcommandHelp(cmd)
+						}
+						if err := myself.CheckRoles([]string{UserAdminName}); err != nil {
+							return err
+						}
+
+						return removeNodes(db, cmd.Args().Slice(), time.Now())
 					},
 				},
 			},
@@ -2632,6 +2871,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							"ID",
 							"User",
 							"Host",
+							"Node",
 							"Status",
 							"Start",
 							"Duration",
@@ -2644,13 +2884,7 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							Align: tw.AlignCenter,
 						})
 						for _, session := range sessions {
-							var duration string
-							if session.StoppedAt == nil || session.StoppedAt.IsZero() {
-								duration = utils.RelTime(session.CreatedAt, time.Now(), "", "")
-							} else {
-								duration = utils.RelTime(session.CreatedAt, *session.StoppedAt, "", "")
-							}
-							duration = strings.Replace(duration, "now", "1 second", 1)
+							duration := sessionDuration(session, time.Now())
 							hostname := naMessage
 							if session.Host != nil {
 								hostname = session.Host.Name
@@ -2659,10 +2893,15 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 							if session.User != nil {
 								username = session.User.Name
 							}
+							node := naMessage
+							if session.Node != "" {
+								node = session.Node
+							}
 							if err := table.Append(
 								fmt.Sprintf("%d", session.ID),
 								username,
 								hostname,
+								node,
 								session.Status,
 								utils.Time(session.CreatedAt),
 								duration,
@@ -2714,12 +2953,24 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			if len(words) == 0 {
 				continue
 			}
+			if err := refreshMyself(); err != nil {
+				if errors.Is(err, errAccessRevoked) {
+					log.Printf("Shell closed: sshUser=%q remote=%q: %v", s.User(), s.RemoteAddr(), err)
+					return err
+				}
+				// database error: this command is refused, not the shell
+				fmt.Fprintf(s, "error: can't check your access: %v\n", err)
+				continue
+			}
 			dbmodels.NewEvent("shell", words[0]).SetAuthor(myself).SetArg("interactive", true).SetArg("args", words[1:]).Log(db)
 			if err := app.Run(context.Background(), append([]string{"config"}, words...)); err != nil {
 				fmt.Fprintf(s, "error: %v\n", err)
 			}
 		}
 	} else { // uninteractive mode
+		if err := refreshMyself(); err != nil {
+			return cli.Exit(err, 1)
+		}
 		dbmodels.NewEvent("shell", sshCommand[0]).SetAuthor(myself).SetArg("interactive", false).SetArg("args", sshCommand[1:]).Log(db)
 		if err := app.Run(context.Background(), append([]string{"config"}, sshCommand...)); err != nil {
 			return cli.Exit(err, 1)
@@ -2736,6 +2987,8 @@ func wrapText(in string, length int) string {
 	return in[0:length-3] + "..."
 }
 
+// parseInputURL parses the connection URL of a host: ssh only (the scheme is
+// optional), and without password since sshportal connects with a key.
 func parseInputURL(input string) (*url.URL, error) {
 	if !strings.Contains(input, "://") {
 		input = "ssh://" + input
@@ -2743,6 +2996,14 @@ func parseInputURL(input string) (*url.URL, error) {
 	u, err := url.Parse(input)
 	if err != nil {
 		return nil, err
+	}
+	if dbmodels.BastionScheme(u.Scheme) != dbmodels.BastionSchemeSSH {
+		return nil, fmt.Errorf("unsupported scheme %q: only ssh is supported", u.Scheme)
+	}
+	if u.User != nil {
+		if _, set := u.User.Password(); set {
+			return nil, fmt.Errorf("passwords are not supported in the URL: sshportal connects to the hosts with a key (--key)")
+		}
 	}
 	return u, nil
 }
@@ -2810,4 +3071,53 @@ func FetchPaginated[T any](
 	}
 
 	return results, nil
+}
+
+// checkNameAvailable returns a clear error when an object of the model's table
+// already has this name (instead of the error of the unique index).
+func checkNameAvailable(db *gorm.DB, model interface{}, kind, name string) error {
+	var count int64
+	if err := db.Unscoped().Model(model).Where("name = ?", name).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return fmt.Errorf("a %s named %q already exists", kind, name)
+	}
+	return nil
+}
+
+// checkAdminsLeft refuses to remove the users of userIDs, or their admin role,
+// when it would leave no admin: nobody could administrate sshportal anymore.
+func checkAdminsLeft(db *gorm.DB, userIDs []uint) error {
+	var admins []uint
+	if err := db.Table("user_user_roles").
+		Joins("JOIN user_roles ON user_roles.id = user_user_roles.user_role_id").
+		Where("user_roles.name = ?", UserAdminName).
+		Pluck("user_user_roles.user_id", &admins).Error; err != nil {
+		return err
+	}
+	removed := map[uint]bool{}
+	for _, id := range userIDs {
+		removed[id] = true
+	}
+	touched, left := false, 0
+	for _, id := range admins {
+		if removed[id] {
+			touched = true
+		} else {
+			left++
+		}
+	}
+	if touched && left == 0 {
+		return fmt.Errorf("this would leave no admin: give the admin role to another user first")
+	}
+	return nil
+}
+
+func userIDs(users []dbmodels.User) []uint {
+	ids := make([]uint, 0, len(users))
+	for _, user := range users {
+		ids = append(ids, user.ID)
+	}
+	return ids
 }

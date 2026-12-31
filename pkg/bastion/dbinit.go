@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"os"
 	"os/user"
+	"strconv"
 	"strings"
 
 	"github.com/alterway/sshportal/pkg/crypto"
@@ -23,6 +24,26 @@ const (
 	UserDefault    = "default"
 	CommentDefault = "created by sshportal"
 )
+
+// LastMigrationID is the last database migration known by this instance (set
+// by DBInit).
+var LastMigrationID string
+
+// databaseMigrationID returns the last migration applied to the database
+// (possibly by a newer instance): the greatest numeric ID.
+func databaseMigrationID(db *gorm.DB) (string, error) {
+	var ids []string
+	if err := db.Table("migrations").Pluck("id", &ids).Error; err != nil {
+		return "", err
+	}
+	last, lastNum := "", -1
+	for _, id := range ids {
+		if num, err := strconv.Atoi(id); err == nil && num > lastNum {
+			last, lastNum = id, num
+		}
+	}
+	return last, nil
+}
 
 // Old migrations have been removed in v1.31.0
 // Upgrading from a very old release is not supported
@@ -43,11 +64,15 @@ func checkUpgradePath(db *gorm.DB) error {
 	return nil
 }
 
-func DBInit(db *gorm.DB, aesKey string) error {
+// DBInit migrates the database and closes the sessions left active by a
+// previous run of node (see closeNodeActiveSessions). inviteDisabled tells
+// whether the invitations are disabled on this instance (--disable-invite), for
+// the creation of the first admin.
+func DBInit(db *gorm.DB, aesKey, node string, inviteDisabled bool) error {
 	log.SetOutput(io.Discard)
 	log.SetOutput(os.Stderr)
 
-	m := gormigrate.New(db, gormigrate.DefaultOptions, []*gormigrate.Migration{
+	migrations := []*gormigrate.Migration{
 		{
 			ID: "33",
 			Migrate: func(tx *gorm.DB) error {
@@ -89,7 +114,58 @@ func DBInit(db *gorm.DB, aesKey string) error {
 			},
 			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
 		},
-	})
+		{
+			// indexes of the sessions table (see dbmodels.Session); only the
+			// missing ones, without AutoMigrate (no column change), so that
+			// they can be created beforehand on a big table (e.g. online, node
+			// by node on a Galera cluster)
+			ID: "34",
+			Migrate: func(tx *gorm.DB) error {
+				return createMissingIndexes(tx, &dbmodels.Session{}, dbmodels.SessionIndexes)
+			},
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+		{
+			// node and client address of the sessions (see dbmodels.Session);
+			// only the missing columns, without AutoMigrate, so that they can
+			// be added beforehand
+			ID: "35",
+			Migrate: func(tx *gorm.DB) error {
+				return addMissingColumns(tx, &dbmodels.Session{}, dbmodels.SessionNewColumns)
+			},
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+		{
+			// instances sharing the database (see dbmodels.Node); a new table
+			ID: "36",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&dbmodels.Node{})
+			},
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+		{
+			// password authentication to the hosts removed: the passwords
+			// are deleted from the database (see removeHostPasswords)
+			ID:       "37",
+			Migrate:  removeHostPasswords,
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+		{
+			// the invitation tokens are stored hashed (see hashInviteToken)
+			ID:       "38",
+			Migrate:  hashInviteTokens,
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+		{
+			// foreign key of the hops (hosts.hop_id), missing from the
+			// databases created before gorm v2 (see addHopForeignKey)
+			ID:       "39",
+			Migrate:  addHopForeignKey,
+			Rollback: func(tx *gorm.DB) error { return fmt.Errorf("not implemented") },
+		},
+	}
+	LastMigrationID = migrations[len(migrations)-1].ID
+	m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
 
 	// Only runs if the `migrations` table is empty (fresh install):
 	// creates the final schema directly and marks "33" as already applied.
@@ -106,6 +182,7 @@ func DBInit(db *gorm.DB, aesKey string) error {
 			&dbmodels.ACL{},
 			&dbmodels.Session{},
 			&dbmodels.Event{},
+			&dbmodels.Node{},
 		)
 	})
 
@@ -115,11 +192,96 @@ func DBInit(db *gorm.DB, aesKey string) error {
 
 	dbmodels.NewEvent("system", "migrated").Log(db)
 
+	// the roles are used by the code: always there
 	if err := ensureRoles(db, UserAdmin, "listhosts"); err != nil {
 		return err
 	}
 
-	if err := ensureSSHKey(db, UserDefault, aesKey); err != nil {
+	// the default objects are only created in a new database (without user,
+	// so that a first start interrupted before the admin's creation is
+	// completed by the next one): removed or renamed afterwards, they are
+	// not created again
+	var users int64
+	if err := db.Table("users").Count(&users).Error; err != nil {
+		return err
+	}
+	if users == 0 {
+		if err := createDefaultObjects(db, aesKey, inviteDisabled); err != nil {
+			return err
+		}
+	}
+
+	// the server's identity, needed to start: created again if it is missing,
+	// which changes the identity seen by the clients
+	created, err := ensureSSHKey(db, "host", aesKey)
+	if err != nil {
+		return err
+	}
+	if created && users > 0 {
+		log.Printf("warning: the host key of sshportal was missing, a new one was generated: the SSH clients will see a changed host key")
+	}
+
+	warnACLHostPatterns(db)
+
+	return closeNodeActiveSessions(db, node)
+}
+
+// closeNodeActiveSessions closes the sessions left active by a previous run of
+// this node: those of the other nodes sharing the database are still running.
+// The sessions without node (created before migration 35, or by an older
+// instance) can't be attributed and are closed too, as before.
+func closeNodeActiveSessions(db *gorm.DB, node string) error {
+	return db.Table("sessions").
+		Where("status = ?", string(dbmodels.SessionStatusActive)).
+		Where("node = ? OR node = '' OR node IS NULL", node).
+		Updates(&dbmodels.Session{
+			Status: string(dbmodels.SessionStatusClosed),
+			ErrMsg: "sshportal was halted while the connection was still active",
+		}).Error
+}
+
+func addMissingColumns(db *gorm.DB, model interface{}, fields []string) error {
+	migrator := db.Migrator()
+	for _, field := range fields {
+		if migrator.HasColumn(model, field) {
+			continue
+		}
+		if err := migrator.AddColumn(model, field); err != nil {
+			return fmt.Errorf("add column %s: %w", field, err)
+		}
+	}
+	return nil
+}
+
+func createMissingIndexes(db *gorm.DB, model interface{}, names []string) error {
+	migrator := db.Migrator()
+	for _, name := range names {
+		if migrator.HasIndex(model, name) {
+			continue
+		}
+		log.Printf("info: creating index %s (may take a while on a big table)", name)
+		if err := migrator.CreateIndex(model, name); err != nil {
+			return fmt.Errorf("create index %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func ensureRoles(db *gorm.DB, names ...string) error {
+	for _, name := range names {
+		role := dbmodels.UserRole{Name: name}
+		if err := db.Where(&role).FirstOrCreate(&role).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// createDefaultObjects creates the objects of a new database: the `default`
+// key, user group and host group, an ACL allowing the latter to reach the
+// former, and the first admin.
+func createDefaultObjects(db *gorm.DB, aesKey string, inviteDisabled bool) error {
+	if _, err := ensureSSHKey(db, UserDefault, aesKey); err != nil {
 		return err
 	}
 
@@ -137,53 +299,33 @@ func DBInit(db *gorm.DB, aesKey string) error {
 		return err
 	}
 
-	if err := ensureAdminUser(db, defaultUserGroup); err != nil {
-		return err
-	}
-
-	if err := ensureSSHKey(db, "host", aesKey); err != nil {
-		return err
-	}
-
-	// close unclosed connections
-	return db.Table("sessions").Where("status = ?", "active").Updates(&dbmodels.Session{
-		Status: string(dbmodels.SessionStatusClosed),
-		ErrMsg: "sshportal was halted while the connection was still active",
-	}).Error
+	return ensureAdminUser(db, defaultUserGroup, inviteDisabled)
 }
 
-func ensureRoles(db *gorm.DB, names ...string) error {
-	for _, name := range names {
-		role := dbmodels.UserRole{Name: name}
-		if err := db.Where(&role).FirstOrCreate(&role).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func ensureSSHKey(db *gorm.DB, name, aesKey string) error {
+// ensureSSHKey creates the key if there is none with this name, telling
+// whether it did.
+func ensureSSHKey(db *gorm.DB, name, aesKey string) (bool, error) {
 	var count int64
 	if err := db.Table("ssh_keys").Where("name = ?", name).Count(&count).Error; err != nil {
-		return err
+		return false, err
 	}
 	if count > 0 {
-		return nil
+		return false, nil
 	}
 
 	key, err := crypto.NewSSHKey("ed25519", 1)
 	if err != nil {
-		return err
+		return false, err
 	}
 	key.Name = name
 	key.Comment = CommentDefault
 
 	if aesKey != "" {
 		if err := crypto.EncryptField(aesKey, &key.PrivKey); err != nil {
-			return fmt.Errorf("failed to encrypt PrivKey %d: %v", key.ID, err)
+			return false, fmt.Errorf("failed to encrypt PrivKey %d: %v", key.ID, err)
 		}
 	}
-	return db.Create(&key).Error
+	return true, db.Create(&key).Error
 }
 
 func ensureDefaultHostGroup(db *gorm.DB) (dbmodels.HostGroup, error) {
@@ -216,7 +358,11 @@ func ensureDefaultACL(db *gorm.DB, userGroup dbmodels.UserGroup, hostGroup dbmod
 }
 
 // ensureAdminUser creates the first admin account if the users table is empty.
-func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup) error {
+// With SSHPORTAL_DEFAULT_ADMIN_KEY (a public key in the authorized_keys
+// format), the admin gets this key and no invitation; otherwise it gets an
+// invitation token (SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN, or a random one),
+// which needs the invitations enabled.
+func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup, inviteDisabled bool) error {
 	var count int64
 	if err := db.Table("users").Count(&count).Error; err != nil {
 		return err
@@ -225,12 +371,26 @@ func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup) error {
 		return nil
 	}
 
-	inviteToken, err := randStringBytes(16)
-	if err != nil {
-		return err
-	}
-	if t := os.Getenv("SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN"); t != "" {
-		inviteToken = t
+	var adminKeys []*dbmodels.UserKey
+	inviteToken := "" // stored hashed: only shown in the log below
+	if line := os.Getenv("SSHPORTAL_DEFAULT_ADMIN_KEY"); line != "" {
+		key, err := newUserKey(line)
+		if err != nil {
+			return fmt.Errorf("SSHPORTAL_DEFAULT_ADMIN_KEY: %v", err)
+		}
+		key.Comment = CommentDefault
+		adminKeys = append(adminKeys, &key)
+	} else {
+		if inviteDisabled {
+			return fmt.Errorf("the invitations are disabled (--disable-invite): set SSHPORTAL_DEFAULT_ADMIN_KEY to the public key of the first admin")
+		}
+		var err error
+		if inviteToken, err = randStringBytes(16); err != nil {
+			return err
+		}
+		if t := os.Getenv("SSHPORTAL_DEFAULT_ADMIN_INVITE_TOKEN"); t != "" {
+			inviteToken = t
+		}
 	}
 
 	var adminRole dbmodels.UserRole
@@ -252,13 +412,18 @@ func ensureAdminUser(db *gorm.DB, defaultUserGroup dbmodels.UserGroup) error {
 		Email:       fmt.Sprintf("%s@localhost", username),
 		Comment:     CommentDefault,
 		Roles:       []*dbmodels.UserRole{&adminRole},
-		InviteToken: inviteToken,
+		InviteToken: hashInviteToken(inviteToken),
+		Keys:        adminKeys,
 		Groups:      []*dbmodels.UserGroup{&defaultUserGroup},
 	}
 	if err := db.Create(&admin).Error; err != nil {
 		return err
 	}
-	log.Printf("info: '%s' user created. Run 'ssh localhost -p 2222 -l invite:%s' to associate your public key with this account", admin.Name, admin.InviteToken)
+	if inviteToken == "" {
+		log.Printf("info: '%s' user created, with the key of SSHPORTAL_DEFAULT_ADMIN_KEY", admin.Name)
+		return nil
+	}
+	log.Printf("info: '%s' user created. Run 'ssh localhost -p 2222 -l invite:%s' to associate your public key with this account", admin.Name, inviteToken)
 	return nil
 }
 
@@ -278,16 +443,13 @@ func randStringBytes(n int) (string, error) {
 
 func MigrateToGCMCipher(db *gorm.DB, aesKey string) error {
 	var sshKeys []*dbmodels.SSHKey
-	var hosts []*dbmodels.Host
 
 	if aesKey == "" {
 		return nil
 	}
 
-	if err := db.Where("password <> ''").Find(&hosts).Error; err != nil {
-		return err
-	}
-
+	// the passwords of the hosts are not re-encrypted: they are deleted by
+	// migration 37 (see removeHostPasswords)
 	if err := db.Find(&sshKeys).Error; err != nil {
 		return err
 	}
@@ -334,39 +496,9 @@ func MigrateToGCMCipher(db *gorm.DB, aesKey string) error {
 		}
 	}
 
-	// If we are here this means there is no GCM encrypted fields (we abort above if we
-	// find a AES-GCM encrypted field)
-	//
-	// We can't really test if we are decrypting the CFB-encrypted Password field with
-	// the right AES key so if you only have CFB-encrypted Passwords in your SSHportal
-	// DB and you run v1.29.0 AND provide a bad --aes-key then your passwords will be lost!
-	// If you have at least one encrypted SSH key the problem will be detected above
-	for _, h := range hosts {
-
-		pwdDecryptedWithCfb, err := crypto.DecryptCFBField(aesKey, h.Password)
-		if err != nil {
-			log.Printf("warn(MigrateToGCMCipher): failed to decrypt Password of Host %s | %v", h.Name, err)
-			return nil
-		}
-
-		if pwdDecryptedWithCfb != h.Password {
-			h.Password = pwdDecryptedWithCfb
-		}
-
-		if err := crypto.EncryptField(aesKey, &h.Password); err != nil {
-			return fmt.Errorf("failed to reencrypt Password of Host %s: %v", h.Name, err)
-		}
-	}
-
 	// We only update the DB now to prevent encryption of plaintext field with a bad
 	// AES key (which could be detected too late if done in the first loop)
 	err := db.Transaction(func(tx *gorm.DB) error {
-		for _, h := range hosts {
-			err := tx.Model(hosts).Where("id = ?", h.ID).Update("password", h.Password).Error
-			if err != nil {
-				return fmt.Errorf("failed to update password of Host '%s' in DB | %v", h.Name, err)
-			}
-		}
 		for _, k := range sshKeys {
 			err := tx.Model(sshKeys).Where("id = ?", k.ID).Update("priv_key", k.PrivKey).Error
 			if err != nil {
@@ -383,6 +515,94 @@ func MigrateToGCMCipher(db *gorm.DB, aesKey string) error {
 	}
 
 	return nil
+}
+
+// removeHostPasswords deletes the passwords of the hosts (legacy password
+// column and ssh://user:password@host URLs), removed hosts included: sshportal
+// only connects to the hosts with a key. The column is kept, emptied, so that
+// the schema and the backups don't change. A host left without key can't be
+// reached until one is set (host update --key).
+func removeHostPasswords(tx *gorm.DB) error {
+	var hosts []*dbmodels.Host
+	if err := tx.Unscoped().Select("id", "name", "password", "url", "ssh_key_id", "deleted_at").
+		Where("password <> '' OR url LIKE ?", "%:%@%").Find(&hosts).Error; err != nil {
+		return err
+	}
+	for _, host := range hosts {
+		if !host.RemovePassword() {
+			continue
+		}
+		if err := tx.Unscoped().Model(&dbmodels.Host{}).Where("id = ?", host.ID).
+			Updates(map[string]interface{}{"password": host.Password, "url": host.URL}).Error; err != nil {
+			return fmt.Errorf("failed to remove the password of host %q: %v", host.Name, err)
+		}
+		if host.DeletedAt.Valid {
+			continue
+		}
+		if host.SSHKeyID == 0 {
+			log.Printf("warning: host %q: password removed (password authentication is not supported anymore) and no key set: it can't be reached until one is set with 'host update --key'", host.Name)
+		} else {
+			log.Printf("warning: host %q: password removed (password authentication is not supported anymore), its key is used", host.Name)
+		}
+	}
+	return nil
+}
+
+// addHopForeignKey creates the foreign key of hosts.hop_id (ON DELETE SET
+// NULL), declared by dbmodels.Host but missing from the databases created
+// before gorm v2, where deleting a host left the hosts using it as hop with a
+// hop_id that designates no host. Those hop_id are emptied first (the hosts
+// are then reached directly, as the previous versions silently did, while
+// the connections through a hop not found are now refused): each one is
+// logged, to set the right hop again with 'host update --hop'.
+func addHopForeignKey(tx *gorm.DB) error {
+	type orphan struct {
+		ID    uint
+		Name  string
+		HopID uint
+	}
+	var orphans []orphan
+	// the subquery on the same table is in a SELECT, not in the UPDATE
+	// (refused by MySQL)
+	if err := tx.Raw("SELECT id, name, hop_id FROM hosts WHERE hop_id IS NOT NULL AND hop_id NOT IN (SELECT id FROM hosts)").
+		Scan(&orphans).Error; err != nil {
+		return err
+	}
+	if len(orphans) > 0 {
+		ids := make([]uint, 0, len(orphans))
+		for _, o := range orphans {
+			ids = append(ids, o.ID)
+			if o.HopID != 0 {
+				log.Printf("warning: host %q: its hop (id %d) does not exist, hop removed: it is now reached directly, set its hop again with 'host update --hop' if needed", o.Name, o.HopID)
+			}
+		}
+		if err := tx.Exec("UPDATE hosts SET hop_id = NULL WHERE id IN ?", ids).Error; err != nil {
+			return fmt.Errorf("failed to remove the hops not found: %w", err)
+		}
+	}
+	if tx.Migrator().HasConstraint(&dbmodels.Host{}, "Hop") {
+		return nil
+	}
+	if tx.Name() != "sqlite" {
+		return tx.Migrator().CreateConstraint(&dbmodels.Host{}, "Hop")
+	}
+	// SQLite can't add a constraint: the table is recreated, copied then
+	// dropped, and dropping it with the foreign keys checked would apply
+	// their ON DELETE (hop_id emptied, groups of the hosts deleted...). The
+	// pragma applies to a connection, outside of a transaction.
+	return tx.Connection(func(conn *gorm.DB) error {
+		var enabled int
+		if err := conn.Raw("PRAGMA foreign_keys").Scan(&enabled).Error; err != nil {
+			return err
+		}
+		if enabled == 1 {
+			if err := conn.Exec("PRAGMA foreign_keys = OFF").Error; err != nil {
+				return err
+			}
+			defer conn.Exec("PRAGMA foreign_keys = ON")
+		}
+		return conn.Migrator().CreateConstraint(&dbmodels.Host{}, "Hop")
+	})
 }
 
 func migrateToGormV2(db *gorm.DB) error {
