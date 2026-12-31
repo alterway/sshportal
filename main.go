@@ -114,6 +114,12 @@ func main() {
 					Usage:   "How long an address is banned, and the period over which its failures are counted",
 				},
 				&cli.DurationFlag{
+					Name:    "access-check-interval",
+					Sources: cli.EnvVars("SSHPORTAL_ACCESS_CHECK_INTERVAL"),
+					Value:   time.Minute,
+					Usage:   "How often the access of the open sessions to the hosts is checked again (user or key removed, ACLs no longer allowing the host): a session no longer allowed is closed. Runs --acl-check-cmd at each check. 0 disables the checks",
+				},
+				&cli.DurationFlag{
 					Name:    "session-retention-duration",
 					Sources: cli.EnvVars("SSHPORTAL_SESSION_RETENTION_DURATION"),
 					Value:   10 * 24 * time.Hour,

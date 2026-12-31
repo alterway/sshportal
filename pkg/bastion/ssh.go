@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alterway/sshportal/pkg/crypto"
@@ -40,6 +41,9 @@ type authContext struct {
 	limiter     *AuthLimiter
 	authMethod  string
 	authSuccess bool
+	// accessCheckInterval: period of the checks of the access of the open
+	// sessions to the hosts (0: no check)
+	accessCheckInterval time.Duration
 }
 
 type userType string
@@ -133,8 +137,10 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 			sessionConfigs := make([]sessionConfig, 0)
 			currentHost := host
 			visited := map[uint]bool{}
+			var hostIDs []uint // the host and its hops, checked again while the session is open
 			for currentHost != nil {
 				visited[currentHost.ID] = true
+				hostIDs = append(hostIDs, currentHost.ID)
 				clientConfig, err2 := bastionClientConfig(ctx, currentHost)
 				if err2 != nil {
 					ch, _, err3 := newChan.Accept()
@@ -190,7 +196,35 @@ func ChannelHandler(srv *gliderssh.Server, conn *ssh.ServerConn, newChan ssh.New
 				return
 			}
 			go func() {
-				err = multiChannelHandler(conn, newChan, ctx, sessionConfigs, sess.ID)
+				// the access is checked again while the session is open: a
+				// user or key removed, or ACLs no longer allowing the host
+				// (expired, changed, user or host out of the groups), close
+				// the connection
+				stop := make(chan struct{})
+				var (
+					revokedMu sync.Mutex
+					revoked   error
+				)
+				if actx.accessCheckInterval > 0 {
+					userID, keyID := actx.user.ID, actx.userKey.ID
+					go watchAccess(actx.accessCheckInterval, stop,
+						func() error { return checkAccess(actx.db, actx.aclCheckCmd, userID, keyID, hostIDs) },
+						func(reason error) {
+							log.Printf("Session %v closed: sshUser=%q remote=%q host=%q: %v", sess.ID, conn.User(), conn.RemoteAddr(), host.Name, reason)
+							revokedMu.Lock()
+							revoked = reason
+							revokedMu.Unlock()
+							_ = conn.Close()
+						})
+				}
+
+				err := multiChannelHandler(conn, newChan, ctx, sessionConfigs, sess.ID)
+				close(stop)
+				revokedMu.Lock()
+				if revoked != nil {
+					err = revoked
+				}
+				revokedMu.Unlock()
 				if err != nil {
 					log.Printf("Error on session %v: %v", sess.ID, err)
 				}
@@ -251,24 +285,12 @@ func bastionClientConfig(ctx gliderssh.Context, host *dbmodels.Host) (*ssh.Clien
 		return nil, err
 	}
 
-	var tmpUser dbmodels.User
-	if err = actx.db.Preload("Groups").Preload("Groups.ACLs").Where("id = ?", actx.user.ID).First(&tmpUser).Error; err != nil {
+	allowed, err := aclAllows(actx.db, actx.aclCheckCmd, actx.user.ID, host.ID)
+	if err != nil {
 		return nil, err
 	}
-
-	var tmpHost dbmodels.Host
-	if err = actx.db.Preload("Groups").Preload("Groups.ACLs").Where("id = ?", host.ID).First(&tmpHost).Error; err != nil {
-		return nil, err
-	}
-
-	action := checkACLs(tmpUser, tmpHost, actx.aclCheckCmd)
-	switch action {
-	case string(dbmodels.ACLActionAllow):
-		// do nothing
-	case string(dbmodels.ACLActionDeny):
+	if !allowed {
 		return nil, fmt.Errorf("you don't have permission to that host")
-	default:
-		return nil, fmt.Errorf("invalid ACL action: %q", action)
 	}
 	return clientConfig, nil
 }
@@ -329,6 +351,9 @@ type AuthConfig struct {
 	// Limiter bans the addresses with too many authentication failures
 	// (nil: no limit).
 	Limiter *AuthLimiter
+	// AccessCheckInterval: period of the checks of the access of the open
+	// sessions to the hosts (0: no check)
+	AccessCheckInterval time.Duration
 }
 
 func newAuthContext(db *gorm.DB, cfg AuthConfig, ctx gliderssh.Context, authMethod string) *authContext {
@@ -345,6 +370,8 @@ func newAuthContext(db *gorm.DB, cfg AuthConfig, ctx gliderssh.Context, authMeth
 		inviteDisabled: cfg.InviteDisabled,
 		limiter:        cfg.Limiter,
 		authMethod:     authMethod,
+
+		accessCheckInterval: cfg.AccessCheckInterval,
 	}
 	ctx.SetValue(authContextKey, actx)
 	return actx

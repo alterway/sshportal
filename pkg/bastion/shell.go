@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"regexp"
@@ -94,10 +96,22 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 
 	dbmodels.InitValidator()
 
+	// the user is loaded again before each command (see refreshMyself): a
+	// role removed, or the user or its key removed, apply at once to an
+	// open shell. A copy, the channels of a connection sharing actx.
+	me := actx.user
 	var (
-		myself = &actx.user
+		myself = &me
 		db     = actx.db
 	)
+	refreshMyself := func() error {
+		user, err := loadConnUser(db, actx.user.ID, actx.userKey.ID)
+		if err != nil {
+			return err
+		}
+		*myself = user
+		return nil
+	}
 
 	app.Commands = []*cli.Command{
 		{
@@ -2939,12 +2953,24 @@ func shell(s gliderssh.Session, version, gitSha, gitTag string) error {
 			if len(words) == 0 {
 				continue
 			}
+			if err := refreshMyself(); err != nil {
+				if errors.Is(err, errAccessRevoked) {
+					log.Printf("Shell closed: sshUser=%q remote=%q: %v", s.User(), s.RemoteAddr(), err)
+					return err
+				}
+				// database error: this command is refused, not the shell
+				fmt.Fprintf(s, "error: can't check your access: %v\n", err)
+				continue
+			}
 			dbmodels.NewEvent("shell", words[0]).SetAuthor(myself).SetArg("interactive", true).SetArg("args", words[1:]).Log(db)
 			if err := app.Run(context.Background(), append([]string{"config"}, words...)); err != nil {
 				fmt.Fprintf(s, "error: %v\n", err)
 			}
 		}
 	} else { // uninteractive mode
+		if err := refreshMyself(); err != nil {
+			return cli.Exit(err, 1)
+		}
 		dbmodels.NewEvent("shell", sshCommand[0]).SetAuthor(myself).SetArg("interactive", false).SetArg("args", sshCommand[1:]).Log(db)
 		if err := app.Run(context.Background(), append([]string{"config"}, sshCommand...)); err != nil {
 			return cli.Exit(err, 1)

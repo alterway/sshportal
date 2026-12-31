@@ -217,6 +217,7 @@ Demo:
 | `--disable-invite` | `SSHPORTAL_DISABLE_INVITE` | `false` | Disables the invitations on this instance: `user invite`, `user update --gen_invite` and the `invite:<token>` logins are refused, the users are created with `user create --key`. The pending invitations stay in the database, unusable on this instance. With a new database, set `SSHPORTAL_DEFAULT_ADMIN_KEY` (see [Default objects](#default-objects)). |
 | `--auth-max-failures` | `SSHPORTAL_AUTH_MAX_FAILURES` | `20` | Authentication failures after which an address is banned. `0` disables the ban. See [Authentication failures](#authentication-failures). |
 | `--auth-ban-duration` | `SSHPORTAL_AUTH_BAN_DURATION` | `15m` | How long an address is banned, and the period over which its failures are counted. |
+| `--access-check-interval` | `SSHPORTAL_ACCESS_CHECK_INTERVAL` | `1m` | How often the access of the open sessions to the hosts is checked again. `0` disables the checks. See [Open connections](#open-connections). |
 | `--session-retention-duration` | `SSHPORTAL_SESSION_RETENTION_DURATION` | `240h` (10 days) | How long the closed sessions are kept in the database. |
 | `--session-cleanup-interval` | `SSHPORTAL_SESSION_CLEANUP_INTERVAL` | `12h` | How often the old sessions are deleted from the database. `0` disables the cleanup. |
 | `--session-cleanup-batch-size` | `SSHPORTAL_SESSION_CLEANUP_BATCH_SIZE` | `5000` | Sessions deleted per transaction. `0` deletes them all in one transaction. |
@@ -250,6 +251,13 @@ With `--acl-check-cmd`, sshportal runs this command after its own decision, and 
 3. the host, as JSON.
 
 It must print `allow` or `deny`. If it fails, takes more than 2 seconds or prints anything else, the decision of sshportal is kept.
+
+### Open connections
+
+The access is checked again while a connection is open:
+
+- In the shell, the user is loaded again before each command: a role removed (`user update --unassign-role admin`) applies to the next command, and the shell is closed if the user or the key of the connection was removed.
+- The sessions to the hosts are checked every `--access-check-interval` (1 minute by default): the connection is closed, and the reason recorded with the session, if the user or its key was removed, the host or one of its hops removed, or the ACLs no longer allow the host or one of its hops (ACL expired, changed or removed, user or host out of the groups). `--acl-check-cmd` runs at each check. A check that fails because of the database (unavailable...) is logged and keeps the session.
 
 ---
 

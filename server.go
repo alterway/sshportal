@@ -32,6 +32,7 @@ type serverConfig struct {
 	inviteDisabled           bool
 	authMaxFailures          int
 	authBanDuration          time.Duration
+	accessCheckInterval      time.Duration
 	sessionRetentionDuration time.Duration
 	sessionCleanupInterval   time.Duration
 	sessionCleanupBatchSize  int
@@ -51,6 +52,7 @@ func parseServerConfig(c *cli.Command) (*serverConfig, error) {
 		inviteDisabled:           c.Bool("disable-invite"),
 		authMaxFailures:          c.Int("auth-max-failures"),
 		authBanDuration:          c.Duration("auth-ban-duration"),
+		accessCheckInterval:      c.Duration("access-check-interval"),
 		sessionRetentionDuration: c.Duration("session-retention-duration"),
 		sessionCleanupInterval:   c.Duration("session-cleanup-interval"),
 		sessionCleanupBatchSize:  c.Int("session-cleanup-batch-size"),
@@ -211,6 +213,8 @@ func server(c *serverConfig) (err error) {
 		NodeName:       c.nodeName,
 		InviteDisabled: c.inviteDisabled,
 		Limiter:        bastion.NewAuthLimiter(c.authMaxFailures, c.authBanDuration),
+
+		AccessCheckInterval: c.accessCheckInterval,
 	}
 	for _, opt := range []gliderssh.Option{
 		// custom PublicKeyAuth handler
