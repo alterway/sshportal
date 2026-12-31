@@ -456,19 +456,11 @@ func PublicKeyAuthHandler(db *gorm.DB, cfg AuthConfig) gliderssh.PublicKeyHandle
 			return errAuthRejected
 		}
 
+		// the host and the ACLs are checked when the client opens a channel
+		// (see ChannelHandler), once its signature is verified: not here,
+		// where a client only offering a key would run the ACL checks,
+		// --acl-check-cmd included, without owning the key
 		actx.authSuccess = true
-
-		if actx.userType() == userTypeBastion {
-			// errors reported to the user once connected
-			host, err := dbmodels.HostByName(actx.db, actx.inputUsername)
-			if err != nil {
-				actx.err = err
-				return nil
-			}
-			if _, err := bastionClientConfig(ctx, host); err != nil {
-				actx.err = err
-			}
-		}
 		return nil
 	}
 }
