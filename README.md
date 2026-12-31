@@ -235,7 +235,7 @@ The program has two other commands: `sshportal healthcheck` (see [Healthcheck](#
 When a user connects to a host, sshportal looks for the ACLs that are linked both to one of the user's groups and to one of the host's groups, and that are currently valid (between their optional start and end dates).
 
 - If there are none, access is denied.
-- Otherwise, the ACL with the smallest weight decides: `allow` or `deny`.
+- Otherwise, the ACL with the smallest weight decides: `allow` or `deny`. At equal weight, `deny` wins.
 
 With a new database, an ACL allows the `default` user group to reach the `default` host group. As new users and hosts go to these groups by default, everyone can reach every host until you change this ACL or the groups.
 

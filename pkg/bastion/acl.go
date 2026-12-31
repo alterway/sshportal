@@ -34,11 +34,22 @@ func warnACLHostPatterns(db *gorm.DB) {
 	}
 }
 
-type byWeight []*dbmodels.ACL
-
-func (a byWeight) Len() int           { return len(a) }
-func (a byWeight) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
-func (a byWeight) Less(i, j int) bool { return a[i].Weight < a[j].Weight }
+// sortACLs sorts the ACLs by decision order: the smallest weight first; at
+// equal weight, deny before allow, so that a deny is always enforced; then
+// by ID, so that the order never depends on the map they come from.
+func sortACLs(acls []*dbmodels.ACL) {
+	sort.Slice(acls, func(i, j int) bool {
+		a, b := acls[i], acls[j]
+		if a.Weight != b.Weight {
+			return a.Weight < b.Weight
+		}
+		aDeny, bDeny := a.Action == string(dbmodels.ACLActionDeny), b.Action == string(dbmodels.ACLActionDeny)
+		if aDeny != bDeny {
+			return aDeny
+		}
+		return a.ID < b.ID
+	})
+}
 
 func checkACLs(user dbmodels.User, host dbmodels.Host, aclCheckCmd string) string {
 	currentTime := time.Now()
@@ -76,7 +87,7 @@ func checkACLs(user dbmodels.User, host dbmodels.Host, aclCheckCmd string) strin
 	for _, acl := range aclMap {
 		acls = append(acls, acl)
 	}
-	sort.Sort(byWeight(acls))
+	sortACLs(acls)
 
 	action, err := checkACLsHook(aclCheckCmd, acls[0].Action, user, host)
 	if err != nil {
