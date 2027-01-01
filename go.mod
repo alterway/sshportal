@@ -2,12 +2,12 @@ module github.com/alterway/sshportal
 
 require (
 	github.com/asaskevich/govalidator/v12 v12.0.0
-	github.com/creack/pty v1.1.24
+	github.com/creack/pty v1.1.25
 	github.com/go-gormigrate/gormigrate/v2 v2.1.7
 	github.com/olekukonko/tablewriter v1.1.5
 	github.com/tailscale/gliderssh v0.3.8
-	github.com/urfave/cli/v3 v3.15.0
-	golang.org/x/crypto v0.61.0
+	github.com/urfave/cli/v3 v3.17.1
+	golang.org/x/crypto v0.62.0
 	golang.org/x/term v0.49.0
 	golang.org/x/tools v0.54.0
 	gorm.io/driver/mysql v1.6.0
